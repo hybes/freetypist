@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="FreeTypist is a free typing assistant for Mac. Local suggestions, spelling fixes and emoji shortcuts, with your writing kept on your device.">
+  <meta name="description" content="Get typing suggestions and fix earlier typos with Tab in Mac apps. FreeTypist is free and runs on your Mac by default.">
   <meta name="theme-color" content="#f8f7f3">
   <title>FreeTypist — a little less typing.</title>
   <link rel="icon" href="/icon.png">
@@ -17,23 +17,27 @@
       <div>
         <p class="eyebrow">A free typing assistant for Mac</p>
         <h1 id="title"><span>A little</span><span>less typing.</span></h1>
-        <p class="lead">FreeTypist suggests the next few words as you write. Press Tab to accept them, correct a misspelling or turn <span class="keep-together"><code>:rocket:</code> into 🚀.</span> Everything runs on your Mac.</p>
+        <p class="lead">FreeTypist suggests the next few words as you write. Press Tab to accept a suggestion or fix a typo, even five words later.</p>
         <a class="button" id="download" href="/download">Download for Mac <span aria-hidden="true">↓</span></a>
         <div class="download-detail" id="release-status" aria-live="polite">Apple silicon · Checking the latest release…</div>
         <noscript><p>Apple silicon. The download link serves the latest available release.</p></noscript>
         <p class="small">Free to use. No account or subscription.</p>
       </div>
-      <div class="example" aria-label="Illustration of FreeTypist suggestions">
+      <div class="example" role="group" aria-label="FreeTypist examples">
         <div class="example-heading"><span>While you’re writing</span><div class="example-toolbar"><span class="example-label">Example</span><button id="example-play" type="button" hidden>Pause</button></div></div>
         <p class="example-line" aria-hidden="true"><span id="example-typed">Thanks for </span><span class="caret"></span><span class="ghost" id="example-ghost">your help.</span></p>
         <p class="sr-only" id="example-description">FreeTypist suggests “your help.” after “Thanks for ”. Tab accepts the suggestion.</p>
-        <div class="example-controls"><span id="example-hint">Press Tab to accept</span><button id="example-accept" type="button" aria-label="Accept the example suggestion">Tab <span aria-hidden="true">⇥</span></button></div>
-        <div class="example-tabs" aria-label="Choose an example"><button type="button" data-example="completion" aria-pressed="true">Complete</button><button type="button" data-example="spelling" aria-pressed="false">Correct</button><button type="button" data-example="emoji" aria-pressed="false">Emoji</button></div>
+        <div class="example-controls"><span id="example-hint">Press Tab to accept</span><button id="example-accept" type="button" aria-describedby="example-description">Tab <span aria-hidden="true">⇥</span></button></div>
+        <div class="example-tabs" role="group" aria-label="Choose an example"><button type="button" data-example="completion" aria-pressed="true">Complete</button><button type="button" data-example="spelling" aria-pressed="false">Correct</button><button type="button" data-example="emoji" aria-pressed="false">Emoji</button></div>
       </div>
     </section>
     <section class="details" aria-labelledby="local-title">
-      <div><p class="eyebrow">Local by design</p><h2 id="local-title">Your words stay <br>on your Mac.</h2></div>
-      <div class="detail-copy"><p>Writing suggestions run on your device. Choose a Qwen 3.5 model in Settings, or use the built-in predictor, spelling fixes and shortcuts without downloading one.</p><p>Adjust the tone, add your own abbreviations and choose which apps FreeTypist works in. Its Playground lets you try suggestions before using them elsewhere.</p><p class="small">Model downloads and update checks need an internet connection. Optional clipboard and window context are processed locally. You control these in Settings.</p></div>
+      <div><p class="eyebrow">Local by default</p><h2 id="local-title">Suggestions work <br>offline.</h2></div>
+      <div class="detail-copy">
+        <p>Use the built-in predictor straight away or download a Qwen 3.5 model. Both run on your Mac.</p>
+        <p>Try suggestions in Playground, add your own abbreviations and choose which apps FreeTypist works in.</p>
+        <p class="small">If you choose another computer running Ollama over Tailscale, FreeTypist sends it up to 320 characters from the current line for each suggestion. Clipboard and window context stay on your Mac.</p>
+      </div>
     </section>
 <section class="setup" aria-labelledby="setup-title"><h2 id="setup-title">Up and typing.</h2><ol><li><strong>Install FreeTypist.</strong><span>Open the download and drag FreeTypist into Applications.</span></li><li><strong>Follow the setup wizard.</strong><span>Download and test the recommended local model, then allow Accessibility access for your installed copy.</span></li><li><strong>Try it in Playground.</strong><span>Press Tab for the full suggestion, Option–Tab for the next word, or Escape to dismiss it. New installations enable emoji shortcuts by default.</span></li></ol><p class="small">Future releases arrive through the app’s signed updater. Find “Check for Updates…” in the menu bar, or enable automatic checks in General.</p></section>
   </main>

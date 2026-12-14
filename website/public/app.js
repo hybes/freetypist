@@ -2,7 +2,7 @@ import { captureException, errorAttributes, isVisitorNetworkFailure, log } from 
 
 const examples = {
   completion: { before: 'Thanks for ', suggestion: 'your help.', after: 'Thanks for your help.', hint: 'Press Tab to accept', description: 'FreeTypist suggests “your help.” after “Thanks for ”. Tab accepts the suggestion.' },
-  spelling: { before: 'I’ll definately be there.', target: 'definately', after: 'I’ll definitely be there.', hint: 'Fix “definately” with Tab', description: 'Tab corrects “I’ll definately be there.” to “I’ll definitely be there.”' },
+  spelling: { before: 'I’ll definately be there in ten minutes', target: 'definately', after: 'I’ll definitely be there in ten minutes', hint: 'Fix “definately” with Tab', description: 'Tab changes “definately” to “definitely” and leaves the cursor after “in ten minutes”.' },
   emoji: { before: 'Ship :rocket:', target: ':rocket:', after: 'Ship 🚀', hint: 'Replace :rocket: with Tab', description: 'Tab replaces “Ship :rocket:” with “Ship 🚀”.' },
 };
 let selected = 'completion';
