@@ -2,6 +2,8 @@ import { captureException, consoleLoggingIntegration, getIsolationScope, logger,
 import { createLogger, createRepeatGate, defaultDsn, errorAttributes, monitoringOptions, sanitizeSpan } from './monitoring.mjs';
 
 const releaseOrigin = 'https://store.brth.uk/connect-dorset/freetypist/releases';
+const siteOrigin = 'https://freetypist.com';
+const aliases = new Set(['www.freetypist.com', 'freetypist.co.uk', 'www.freetypist.co.uk']);
 const archiveName = /^FreeTypist-\d+\.\d+\.\d+-arm64\.(dmg|zip)(\.sha256)?$/;
 
 const log = createLogger(logger);
@@ -42,7 +44,18 @@ const unavailable = (message, status = 503) => new Response(message, {
 export async function handleRequest(request, env, upstream = fetch) {
   const url = new URL(request.url);
   if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
-  if (url.pathname === '/release.json' || url.pathname === '/download') {
+  const metadata = url.pathname === '/release.json' || url.pathname === '/download';
+  const file = url.pathname === '/appcast.xml' || url.pathname.startsWith('/releases/');
+  // Installed copies of FreeTypist use type.cnnct.uk for Sparkle checks and downloads.
+  const legacy = url.hostname === 'type.cnnct.uk';
+  if (aliases.has(url.hostname) || (legacy && !metadata && !file) || url.origin === 'http://freetypist.com') {
+    return Response.redirect(siteOrigin + url.pathname + url.search, 301);
+  }
+  if (legacy && url.protocol === 'http:') {
+    url.protocol = 'https:';
+    return Response.redirect(url, 301);
+  }
+  if (metadata) {
     const started = Date.now();
     let stage = 'fetch';
     let status;
@@ -82,7 +95,7 @@ export async function handleRequest(request, env, upstream = fetch) {
       return unavailable('The Mac download is being prepared. Please try again shortly.');
     }
   }
-  if (url.pathname === '/appcast.xml' || url.pathname.startsWith('/releases/')) {
+  if (file) {
     const name = url.pathname === '/appcast.xml' ? 'appcast.xml' : url.pathname.slice('/releases/'.length);
     if (!archiveName.test(name) && name !== 'appcast.xml') return unavailable('Not found', 404);
     const headers = new Headers({ 'Accept-Encoding': 'identity' });

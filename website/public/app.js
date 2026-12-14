@@ -1,15 +1,15 @@
 import { captureException, errorAttributes, isVisitorNetworkFailure, log } from '../browser.mjs';
 
 const examples = {
-  completion: { before: 'Thanks for ', suggestion: 'your help.', after: 'Thanks for your help.', hint: 'Press Tab to accept', description: 'FreeTypist suggests “your help.” after “Thanks for ”. Tab accepts the suggestion.' },
-  spelling: { before: 'I’ll definately be there in ten minutes', target: 'definately', after: 'I’ll definitely be there in ten minutes', hint: 'Fix “definately” with Tab', description: 'Tab changes “definately” to “definitely” and leaves the cursor after “in ten minutes”.' },
-  emoji: { before: 'Ship :rocket:', target: ':rocket:', after: 'Ship 🚀', hint: 'Replace :rocket: with Tab', description: 'Tab replaces “Ship :rocket:” with “Ship 🚀”.' },
+  completion: { before: 'Hi Sam,\nThanks for ', suggestion: 'sending that over.', description: 'FreeTypist suggests “sending that over.” after “Thanks for”. Tab accepts the suggestion.' },
+  spelling: { before: 'I’ll definately be there in ten minutes', target: 'definately', correction: 'definitely', description: 'Tab changes “definately” to “definitely” and leaves the cursor after “in ten minutes”.' },
+  emoji: { before: 'Ready for launch :rocket:', target: ':rocket:', correction: '🚀', description: 'Tab replaces “:rocket:” with 🚀.' },
 };
 let selected = 'completion';
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let playing = !reducedMotion.matches;
-let phase = playing ? 'typing' : 'suggestion';
-let characters = playing ? 0 : Array.from(examples[selected].before).length;
+let phase = 'suggestion';
+let characters = 0;
 let visible = !('IntersectionObserver' in window);
 let timer;
 const demo = document.querySelector('.example');
@@ -19,36 +19,41 @@ const hint = document.querySelector('#example-hint');
 const accept = document.querySelector('#example-accept');
 const play = document.querySelector('#example-play');
 const description = document.querySelector('#example-description');
+const toolbar = document.querySelector('.toolbar');
+const choices = document.querySelectorAll('[data-example]');
 
 function render() {
   const example = examples[selected];
   const accepted = phase === 'accepted';
   const suggesting = phase === 'suggestion' || phase === 'pressing';
-  typed.textContent = accepted ? example.after : Array.from(example.before).slice(0, characters).join('');
+  const result = example.target ? example.before.replace(example.target, example.correction) : example.before + example.suggestion;
+  const input = phase === 'typing' ? Array.from(example.before).slice(0, characters).join('') : example.before;
+  typed.textContent = accepted ? result : input;
+  hint.textContent = accepted ? 'Accepted with Tab' : 'Accept suggestion';
   if (suggesting && example.target) {
     const start = example.before.indexOf(example.target);
     const replacement = document.createElement('span');
     replacement.className = 'replacement';
     replacement.textContent = example.target;
     typed.replaceChildren(example.before.slice(0, start), replacement, example.before.slice(start + example.target.length));
+    const correction = document.createElement('strong');
+    correction.textContent = example.correction;
+    hint.replaceChildren(example.target + ' → ', correction);
   }
   ghost.textContent = suggesting ? (example.suggestion || '') : '';
-  hint.textContent = accepted ? 'Accepted with Tab' : example.hint;
-  description.textContent = example.description;
-  accept.disabled = accepted || phase === 'pressing';
+  description.textContent = accepted ? result : example.description;
+  accept.firstElementChild.textContent = accepted ? 'Replay' : 'Tab';
   accept.classList.toggle('is-pressed', phase === 'pressing');
   demo.dataset.playing = String(playing);
   demo.dataset.phase = phase;
-  play.hidden = false;
-  play.textContent = playing ? 'Pause' : 'Play';
   play.setAttribute('aria-label', playing ? 'Pause automatic examples' : 'Play automatic examples');
-  document.querySelectorAll('[data-example]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.example === selected)));
+  choices.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.example === selected)));
 }
 
 function queue() {
   clearTimeout(timer);
   if (!playing || !visible || document.hidden) return;
-  const delay = { typing: 75, suggestion: 1500, pressing: 180, accepted: 2200 }[phase];
+  const delay = { typing: 65, suggestion: 3800, pressing: 180, accepted: 1800 }[phase];
   timer = setTimeout(advance, delay);
 }
 
@@ -70,23 +75,26 @@ function advance() {
   queue();
 }
 
-accept.addEventListener('click', () => { phase = 'accepted'; render(); queue(); });
-play.addEventListener('click', () => { playing = !playing; render(); queue(); });
-document.querySelectorAll('[data-example]').forEach(button => button.addEventListener('click', () => {
-  selected = button.dataset.example;
-  phase = 'suggestion';
-  characters = Array.from(examples[selected].before).length;
+function pause(nextPhase) {
+  playing = false;
+  phase = nextPhase;
   render();
   queue();
+}
+
+accept.addEventListener('click', () => pause(phase === 'accepted' ? 'suggestion' : 'accepted'));
+play.addEventListener('click', () => {
+  if (playing) return pause(phase === 'accepted' ? 'accepted' : 'suggestion');
+  playing = true;
+  render();
+  queue();
+});
+choices.forEach(button => button.addEventListener('click', () => {
+  selected = button.dataset.example;
+  pause('suggestion');
 }));
 reducedMotion.addEventListener('change', event => {
-  if (event.matches) {
-    playing = false;
-    phase = 'suggestion';
-    characters = Array.from(examples[selected].before).length;
-    render();
-    queue();
-  }
+  if (event.matches) pause('suggestion');
 });
 document.addEventListener('visibilitychange', queue);
 if ('IntersectionObserver' in window) {
@@ -96,6 +104,7 @@ if ('IntersectionObserver' in window) {
   }, { threshold: 0.15 }).observe(demo);
 }
 render();
+accept.hidden = toolbar.hidden = false;
 queue();
 
 const download = document.querySelector('#download');
@@ -106,13 +115,9 @@ fetch('/release.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) }
   releaseStatus = response.status;
   if (!response.ok) throw new Error(`Release details returned HTTP ${response.status}`);
   const release = await response.json();
-  const platform = document.createElement('span');
-  platform.className = 'release-line';
-  platform.textContent = `v${release.version} · Apple silicon · macOS ${release.minimumSystemVersion.replace(/\.0$/, '')}+`;
-  const trust = document.createElement('span');
-  trust.className = 'release-line';
-  trust.textContent = `${Math.round(release.size / 1e6)} MB download · Notarised by Apple`;
-  status.replaceChildren(platform, trust);
+  const minimum = release.minimumSystemVersion.replace(/\.0$/, '');
+  status.textContent = `Apple silicon · macOS ${minimum}+ · v${release.version} · ${Math.round(release.size / 1e6)} MB`;
+  document.querySelector('#notarised').hidden = !release.notarised;
 }).catch(error => {
   const duration = Math.round(performance.now() - releaseStarted);
   const reason = releaseStatus && releaseStatus >= 400 ? `HTTP ${releaseStatus}` : `${error?.name}: ${error?.message}`;
@@ -123,8 +128,8 @@ fetch('/release.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) }
     'duration_ms': duration, 'page.url': location.href, online: navigator.onLine,
   });
   if (!offline) captureException(error, { tags: { operation: 'release_metadata' } });
-  status.textContent = 'The download is being prepared. Please check back shortly.';
-  download.textContent = 'Download being prepared';
+  status.textContent = 'Please try again in a few minutes.';
+  download.textContent = 'Download unavailable';
   download.setAttribute('aria-disabled', 'true');
   download.removeAttribute('href');
 });

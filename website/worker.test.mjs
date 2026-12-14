@@ -4,8 +4,40 @@ import worker, { handleRequest } from './worker.mjs';
 const releaseOrigin = 'https://store.brth.uk/connect-dorset/freetypist/releases';
 
 const release = { version: '1.1.0', file: 'FreeTypist-1.1.0-arm64.dmg', size: 12345, sha256: 'a'.repeat(64), notarised: true, minimumSystemVersion: '14.0' };
-const request = (path, options) => new Request(`https://type.cnnct.uk${path}`, options);
+const request = (path, options) => new Request(`https://freetypist.com${path}`, options);
 const assets = { ASSETS: { fetch: async () => new Response('<h1>FreeTypist</h1>', { headers: { 'Content-Type': 'text/html' } }) } };
+
+test('aliases redirect to HTTPS, keeping paths and queries on freetypist.com', async () => {
+  for (const host of ['www.freetypist.com', 'freetypist.co.uk', 'www.freetypist.co.uk', 'type.cnnct.uk']) {
+    for (const path of ['/?from=mac', '/a%20b?x=a%2Bb&x=c', '//other.example/path']) {
+      const response = await handleRequest(new Request(`https://${host}${path}`), {});
+      assert.equal(response.status, 301);
+      assert.equal(response.headers.get('Location'), 'https://freetypist.com' + path);
+    }
+  }
+  for (const host of ['freetypist.com', 'www.freetypist.com', 'freetypist.co.uk', 'www.freetypist.co.uk']) {
+    const response = await handleRequest(new Request(`http://${host}/download`, { method: 'HEAD' }), {});
+    assert.equal(response.status, 301);
+    assert.equal(response.headers.get('Location'), 'https://freetypist.com/download');
+  }
+  assert.equal((await handleRequest(new Request('http://localhost:8787/'), assets)).status, 200);
+  assert.equal((await handleRequest(new Request('https://freetypist.co.uk/', { method: 'POST' }), {})).status, 405);
+});
+
+test('the original domain still serves Sparkle and existing download links directly', async () => {
+  const original = 'https://type.cnnct.uk';
+  const fetchLegacy = path => handleRequest(new Request(original + path), {}, async url =>
+    url.endsWith('/mac.json') ? Response.json(release) : new Response(url));
+  for (const path of ['/appcast.xml', '/releases/appcast.xml', '/releases/FreeTypist-1.1.0-arm64.zip', '/releases/' + release.file]) {
+    const response = await fetchLegacy(path);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), releaseOrigin + '/' + path.split('/').pop());
+  }
+  assert.deepEqual(await (await fetchLegacy('/release.json')).json(), release);
+  assert.equal((await fetchLegacy('/download')).headers.get('Location'), '/releases/' + release.file);
+  const insecure = await handleRequest(new Request('http://type.cnnct.uk/appcast.xml'), {});
+  assert.equal(insecure.headers.get('Location'), original + '/appcast.xml');
+});
 
 test('download uses the published, notarised release and bypasses stale caches', async () => {
   const upstream = async (url, options) => {

@@ -4,7 +4,7 @@
 
 FreeTypist suggests the next few words as you type in Mac apps. If you notice a typo a few words later, press **Tab** to fix it and keep typing where you left off. Suggestions run on your Mac by default.
 
-**[Download for Mac](https://type.cnnct.uk/download)** · [Try the examples](https://type.cnnct.uk/) · Apple silicon, macOS 14 or later
+**[Download for Mac](https://freetypist.com/download)** · [Try the examples](https://freetypist.com/#playground) · Apple silicon, macOS 14 or later
 
 Try the **Playground** without granting Accessibility access. For other apps, FreeTypist needs a readable text field and Accessibility permission. Use **App Rules** to exclude an app, keep it local or leave Tab to the app.
 
@@ -101,7 +101,7 @@ FreeTypist uses the font and character bounds beside the cursor when the editor 
 
 ## Downloads and updates
 
-[type.cnnct.uk](https://type.cnnct.uk) serves the download page through Cloudflare Workers. Installers and Sparkle's signed update feed live in the existing MinIO store under `brth/connect-dorset/freetypist/releases`, separate from CNNCT Image. The app offers **Check for Updates…** in its menus and General settings. Sparkle asks about automatic checks; users can change the setting in General.
+[freetypist.com](https://freetypist.com) serves the download page through Cloudflare Workers. Installed apps still use [the original update feed](https://type.cnnct.uk/appcast.xml). Installers and Sparkle's signed update feed live in the existing MinIO store under `brth/connect-dorset/freetypist/releases`, separate from CNNCT Image. The app offers **Check for Updates…** in its menus and General settings. Sparkle asks about automatic checks; users can change the setting in General.
 
 One-time setup on the signing Mac: run Sparkle's `generate_keys --account com.freetypist.app` and copy its **public** key into `SUPublicEDKey` in `Scripts/Info.plist`. Keep the private key in Keychain. Development builds without a public key leave the updater disabled.
 

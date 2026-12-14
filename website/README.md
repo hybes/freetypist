@@ -1,6 +1,8 @@
 # Website
 
-Cloudflare Worker `freetypist-website` serves `type.cnnct.uk`. Source assets live in `public/`; the Mac app is separate.
+Cloudflare Worker `freetypist-website` serves [freetypist.com](https://freetypist.com). Both `www` addresses and `freetypist.co.uk` redirect to the same path and query on the main site. Keep all five custom domains in `wrangler.jsonc`. Installed apps still need `type.cnnct.uk` to serve `/appcast.xml`, `/releases/*`, `/release.json` and `/download` directly. Its other paths redirect to the new site.
+
+Source assets live in `public/`. The Mac app is separate.
 
 Use Node 24 and npm. From this directory:
 

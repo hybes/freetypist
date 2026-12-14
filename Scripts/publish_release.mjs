@@ -59,7 +59,7 @@ async function publish(directory) {
     const response = await fetch(`${origin}/${name}`, { cache: 'no-store' });
     if (!response.ok || await response.text() !== await readFile(join(directory, name), 'utf8')) throw new Error(`Cannot verify ${name}.`);
   }
-  console.log(`Published FreeTypist ${release.version} (${release.build}) at https://type.cnnct.uk`);
+  console.log(`Published FreeTypist ${release.version} (${release.build}) at https://freetypist.com`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

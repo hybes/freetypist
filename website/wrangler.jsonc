@@ -9,6 +9,13 @@
   "compatibility_date": "2026-10-20",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
-  "routes": [{ "pattern": "type.cnnct.uk", "custom_domain": true }],
+  "dev": { "upstream_protocol": "https" },
+  "routes": [
+    { "pattern": "freetypist.com", "custom_domain": true },
+    { "pattern": "www.freetypist.com", "custom_domain": true },
+    { "pattern": "freetypist.co.uk", "custom_domain": true },
+    { "pattern": "www.freetypist.co.uk", "custom_domain": true },
+    { "pattern": "type.cnnct.uk", "custom_domain": true }
+  ],
   "assets": { "directory": "./dist/public", "binding": "ASSETS", "run_worker_first": true }
 }

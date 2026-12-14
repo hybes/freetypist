@@ -51,7 +51,7 @@ mkdir "$work/appcast"
 cp -X "$out/$zip_name" "$work/appcast/$zip_name"
 if [ -f "$out/appcast.xml" ]; then cp -X "$out/appcast.xml" "$work/appcast/appcast.xml"; fi
 "$tools/generate_appcast" --account com.freetypist.app --maximum-deltas 0 \
-    --download-url-prefix https://type.cnnct.uk/releases/ --link https://type.cnnct.uk/ "$work/appcast"
+    --download-url-prefix https://type.cnnct.uk/releases/ --link https://freetypist.com/ "$work/appcast"
 cp -X "$work/appcast/appcast.xml" "$out/appcast.xml"
 python3 - "$app" "$out" "$version" "$build" "$dmg_name" "$zip_name" <<'PY'
 import hashlib, json, pathlib, plistlib, sys

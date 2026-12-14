@@ -3,44 +3,105 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="Get typing suggestions and fix earlier typos with Tab in Mac apps. FreeTypist is free and runs on your Mac by default.">
-  <meta name="theme-color" content="#f8f7f3">
-  <title>FreeTypist — a little less typing.</title>
+  <title>FreeTypist · A free typing assistant for Mac</title>
+  <meta name="description" content="Finish a sentence or fix a typo five words back with Tab. FreeTypist suggests words in Mac apps and works offline. Free, with no account needed.">
+  <meta name="theme-color" content="#101528" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f3f6ff">
+  <link rel="canonical" href="https://freetypist.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://freetypist.com/">
+  <meta property="og:title" content="FreeTypist · A little less typing.">
+  <meta property="og:description" content="Press Tab to finish a sentence or fix a typo five words back. FreeTypist runs on your Mac and works offline.">
+  <meta property="og:image" content="https://freetypist.com/icon-512.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="The FreeTypist key with a white f and orange cursor on blue">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon-512.png">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="wrap"><a class="brand" href="/" aria-label="FreeTypist home"><img src="/icon.png" width="36" height="36" alt="">FreeTypist</a><a href="https://github.com/hybes/freetypist">Source code <span aria-hidden="true">↗</span></a></header>
-  <main class="wrap">
-    <section class="intro" aria-labelledby="title">
+  <header class="wrap">
+    <a class="brand" href="/" aria-label="FreeTypist home"><img src="/icon.png" width="48" height="48" alt="">FreeTypist</a>
+    <nav aria-label="Main">
+      <a href="#setup">Setup</a>
+      <a href="#privacy">Privacy</a>
+      <a href="https://github.com/hybes/freetypist">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main>
+    <section class="intro wrap" aria-labelledby="title">
+      <div class="pitch">
+        <h1 id="title">A little <em>less typing.</em></h1>
+        <p class="lead">FreeTypist suggests the next few words as you write on your Mac. Press <strong>Tab</strong> to accept them or fix a typo, even five words later.</p>
+        <div class="download-row">
+          <a class="button" id="download" href="/download">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+            Download for Mac
+          </a>
+          <span>Free · No account needed<span id="notarised" hidden>Notarised by Apple</span></span>
+        </div>
+        <p id="release-status" aria-live="polite">Apple silicon · macOS 14+</p>
+      </div>
+      <div class="example" id="playground" role="group" aria-label="FreeTypist examples">
+        <span class="app-key"><img width="148" height="148" src="/icon-512.png" alt=""></span>
+        <div class="window">
+          <div class="titlebar"><span class="lights" aria-hidden="true"></span>Playground</div>
+          <div class="editor">
+            <p class="example-line" aria-hidden="true"><span id="example-typed">Hi Sam,<br>Thanks for </span><span class="caret"></span><span class="ghost" id="example-ghost">sending that over.</span></p>
+            <p class="sr-only" id="example-description">FreeTypist suggests “sending that over.” after “Thanks for”. Tab accepts the suggestion.</p>
+            <div class="example-controls">
+              <span id="example-hint">Accept suggestion</span>
+              <button id="example-accept" type="button" aria-describedby="example-description" hidden><span>Tab</span><span aria-hidden="true">⇥</span></button>
+            </div>
+          </div>
+          <div class="toolbar" hidden>
+            <div class="example-tabs" role="group" aria-label="Choose an example">
+              <button type="button" data-example="completion" aria-pressed="true">Complete</button>
+              <button type="button" data-example="spelling" aria-pressed="false">Correct</button>
+              <button type="button" data-example="emoji" aria-pressed="false">Emoji</button>
+            </div>
+            <button id="example-play" type="button" aria-label="Play automatic examples">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path class="play" d="M4 2q0-1 1-.5l9 6q.7.5 0 1l-9 6q-1 .5-1-.5Z"/><path class="pause" d="M3 2h3.5v12H3zm6.5 0H13v12H9.5z"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="shortcuts" aria-label="Default keyboard shortcuts">
+      <ul class="wrap">
+        <li><kbd>Tab ⇥</kbd> Accept a suggestion</li>
+        <li><span><kbd>⌥ Option</kbd> <kbd>Tab ⇥</kbd></span> Take one word</li>
+        <li><kbd>Esc</kbd> Dismiss</li>
+      </ul>
+    </section>
+    <section class="section wrap" id="setup" aria-labelledby="setup-title">
+      <h2 id="setup-title">Set up FreeTypist</h2>
       <div>
-        <p class="eyebrow">A free typing assistant for Mac</p>
-        <h1 id="title"><span>A little</span><span>less typing.</span></h1>
-        <p class="lead">FreeTypist suggests the next few words as you write. Press Tab to accept a suggestion or fix a typo, even five words later.</p>
-        <a class="button" id="download" href="/download">Download for Mac <span aria-hidden="true">↓</span></a>
-        <div class="download-detail" id="release-status" aria-live="polite">Apple silicon · Checking the latest release…</div>
-        <noscript><p>Apple silicon. The download link serves the latest available release.</p></noscript>
-        <p class="small">Free to use. No account or subscription.</p>
-      </div>
-      <div class="example" role="group" aria-label="FreeTypist examples">
-        <div class="example-heading"><span>While you’re writing</span><div class="example-toolbar"><span class="example-label">Example</span><button id="example-play" type="button" hidden>Pause</button></div></div>
-        <p class="example-line" aria-hidden="true"><span id="example-typed">Thanks for </span><span class="caret"></span><span class="ghost" id="example-ghost">your help.</span></p>
-        <p class="sr-only" id="example-description">FreeTypist suggests “your help.” after “Thanks for ”. Tab accepts the suggestion.</p>
-        <div class="example-controls"><span id="example-hint">Press Tab to accept</span><button id="example-accept" type="button" aria-describedby="example-description">Tab <span aria-hidden="true">⇥</span></button></div>
-        <div class="example-tabs" role="group" aria-label="Choose an example"><button type="button" data-example="completion" aria-pressed="true">Complete</button><button type="button" data-example="spelling" aria-pressed="false">Correct</button><button type="button" data-example="emoji" aria-pressed="false">Emoji</button></div>
+        <ol>
+          <li>Open the download and drag FreeTypist into <strong>Applications</strong>.</li>
+          <li>Open FreeTypist. Choose the built-in predictor to start straight away or download the recommended model.</li>
+          <li>Try it in <strong>Playground</strong>. To use FreeTypist in other apps, allow Accessibility access in System Settings.</li>
+        </ol>
+        <p class="small">For updates, choose <strong>Check for Updates…</strong> in the menu bar or turn on automatic checks in General.</p>
       </div>
     </section>
-    <section class="details" aria-labelledby="local-title">
-      <div><p class="eyebrow">Local by default</p><h2 id="local-title">Suggestions work <br>offline.</h2></div>
-      <div class="detail-copy">
-        <p>Use the built-in predictor straight away or download a Qwen 3.5 model. Both run on your Mac.</p>
-        <p>Try suggestions in Playground, add your own abbreviations and choose which apps FreeTypist works in.</p>
-        <p class="small">If you choose another computer running Ollama over Tailscale, FreeTypist sends it up to 320 characters from the current line for each suggestion. Clipboard and window context stay on your Mac.</p>
+    <section class="section wrap" id="privacy" aria-labelledby="privacy-title">
+      <h2 id="privacy-title">Privacy</h2>
+      <div>
+        <p>Suggestions run on your Mac by default and work offline. Writing history is off until you turn it on. Use <strong>App Rules</strong> to exclude sensitive apps.</p>
+        <details>
+          <summary>What gets sent to a remote Ollama server?</summary>
+          <p>If you choose an Ollama server over Tailscale, FreeTypist sends it up to 320 characters from the current line for each suggestion. Clipboard and window context stay on your Mac.</p>
+        </details>
       </div>
     </section>
-<section class="setup" aria-labelledby="setup-title"><h2 id="setup-title">Up and typing.</h2><ol><li><strong>Install FreeTypist.</strong><span>Open the download and drag FreeTypist into Applications.</span></li><li><strong>Follow the setup wizard.</strong><span>Download and test the recommended local model, then allow Accessibility access for your installed copy.</span></li><li><strong>Try it in Playground.</strong><span>Press Tab for the full suggestion, Option–Tab for the next word, or Escape to dismiss it. New installations enable emoji shortcuts by default.</span></li></ol><p class="small">Future releases arrive through the app’s signed updater. Find “Check for Updates…” in the menu bar, or enable automatic checks in General.</p></section>
   </main>
-  <footer class="wrap"><span>FreeTypist</span><div><a href="https://github.com/hybes/freetypist">GitHub</a><a href="https://github.com/hybes/freetypist/issues">Report an issue</a></div></footer>
+  <footer class="wrap">
+    <a class="brand" href="/" aria-label="FreeTypist home"><img src="/icon.png" width="32" height="32" alt="">FreeTypist</a>
+    <a href="https://github.com/hybes/freetypist/issues">Report an issue <span aria-hidden="true">↗</span></a>
+  </footer>
 </body>
 </html>

@@ -23,7 +23,7 @@ const worker = withSentry(() => ({
 } });
 
 const pending = [];
-const response = await worker.fetch(new Request('https://type.cnnct.uk/glitchtip-check'), {}, { waitUntil: promise => pending.push(promise) });
+const response = await worker.fetch(new Request('https://freetypist.com/glitchtip-check'), {}, { waitUntil: promise => pending.push(promise) });
 await response.text();
 await Promise.all(pending);
 for (const { status, types } of sent) console.log(`GlitchTip envelope (${types.join(', ')}): HTTP ${status}`);
