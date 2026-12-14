@@ -1,4 +1,3 @@
-import Cocoa
 import Foundation
 
 public struct PromptContext: Sendable {
@@ -15,6 +14,7 @@ public struct PromptContext: Sendable {
     public let dictionary: [String: String]
     public let learnedSamples: [String]
     public let maxWords: Int
+    public let isAutomatic: Bool
 
     public init(
         precedingText: String,
@@ -29,7 +29,8 @@ public struct PromptContext: Sendable {
         toneInstruction: String = "",
         dictionary: [String: String] = [:],
         learnedSamples: [String] = [],
-        maxWords: Int = 8
+        maxWords: Int = 8,
+        isAutomatic: Bool = false
     ) {
         self.precedingText = precedingText
         self.followingText = followingText
@@ -44,6 +45,7 @@ public struct PromptContext: Sendable {
         self.dictionary = dictionary
         self.learnedSamples = learnedSamples
         self.maxWords = maxWords
+        self.isAutomatic = isAutomatic
     }
 }
 
@@ -59,36 +61,17 @@ struct CompletionPrompt {
 }
 
 public struct PromptBuilder {
-    public static func readSafeClipboardSnippet(enabled: Bool) -> String? {
-        guard enabled else { return nil }
-        let pb = NSPasteboard.general
-        if let types = pb.types {
-            let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
-            let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
-            if types.contains(concealed) || types.contains(transient) {
-                return nil
-            }
-        }
-        guard let raw = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return nil
-        }
-        let clipped = String(raw.prefix(400))
-        if AppSettings.shared.sanitizeSecretsLocally {
-            return SecretSanitizer.sanitize(clipped).sanitized
-        }
-        return clipped
-    }
+    private static let draftLimit = 700
 
     public static func buildSystemPrompt(context: PromptContext, includesDraft: Bool = false) -> String {
         var instructions: [String] = []
         // Keep the system prefix stable across sentence boundaries so the
         // server can reuse it instead of processing the whole prompt again.
-        let task = "Complete the unfinished draft with a brief, relevant continuation."
+        let task = "Continue the same person's unfinished writing."
         let output = includesDraft
-            ? "Return the draft with a few words added; no explanation."
-            : "Return only the words to append; no explanation."
-        instructions.append("\(task) Keep the writer's point of view, language and style. \(output)")
+            ? "Copy the draft exactly and add the next few words."
+            : "Return only the next few words."
+        instructions.append("\(task) \(output) Match its tone, language, capitalisation and punctuation. Never reply to the writer. Use only facts in the draft.")
 
         if !context.toneInstruction.isEmpty {
             instructions.append("Tone & Style: \(context.toneInstruction.prefix(300))")
@@ -102,16 +85,21 @@ public struct PromptBuilder {
     }
 
     public static func buildUserPrompt(context: PromptContext, continuationOnly: Bool = true) -> String {
-        let shouldSanitize = AppSettings.shared.sanitizeSecretsLocally
-        let beforeSlice = String(context.precedingText.suffix(700))
-        let sanitizedBefore = shouldSanitize ? SecretSanitizer.sanitize(beforeSlice).sanitized : beforeSlice
+        buildUserPrompt(context: context, draft: promptDraft(context), continuationOnly: continuationOnly)
+    }
 
+    private static func promptDraft(_ context: PromptContext) -> String {
+        let before = String(context.precedingText.suffix(draftLimit))
+        return AppSettings.shared.sanitizeSecretsLocally ? SecretSanitizer.sanitize(before).sanitized : before
+    }
+
+    private static func buildUserPrompt(context: PromptContext, draft: String, continuationOnly: Bool) -> String {
         // Background belongs in the data message. Keeping the system instruction
         // stable also lets the local server reuse its prompt cache while typing.
         var parts: [String] = []
         if context.bundleIdentifier != "com.freetypist.playground" {
             let background = [context.deepContextSummary, context.clipboardSnippet ?? "", context.windowTitle ?? ""]
-                .filter { isRelevantBackground($0, to: context.precedingText) }.joined(separator: "\n")
+                .filter { !$0.isEmpty && isRelevantBackground($0, to: draft) }.joined(separator: "\n")
             if !background.isEmpty {
                 parts.append("<background>\n\(background.prefix(600))\n</background>")
             }
@@ -120,9 +108,10 @@ public struct PromptBuilder {
             let samples = context.learnedSamples.prefix(2).map { String($0.suffix(120)) }.joined(separator: "\n")
             parts.append("<writing_style_examples>\n\(samples)\n</writing_style_examples>")
         }
-        parts.append("Draft: \(sanitizedBefore)")
+        parts.append("Draft: \(draft)")
         if !context.followingText.isEmpty {
             let after = String(context.followingText.prefix(160))
+            let shouldSanitize = AppSettings.shared.sanitizeSecretsLocally
             parts.append("<after>\(shouldSanitize ? SecretSanitizer.sanitize(after).sanitized : after)</after>")
         }
         if continuationOnly { parts.append("Missing continuation:") }
@@ -134,13 +123,13 @@ public struct PromptBuilder {
     /// such as "perform" + "ace", even with a larger model. Only the new suffix
     /// reaches the editor; the writer's existing text is never replaced.
     static func completionPrompt(context: PromptContext) -> CompletionPrompt {
-        let prefix = String(context.precedingText.suffix(700))
+        let prefix = promptDraft(context)
         // Space-prefixed word tokens must remain available to the model. A
         // literal trailing space in the prefill splits that token boundary and
         // biases the next token towards numbers/symbols. Output normalisation
         // still uses the exact cursor text, so no user whitespace is removed.
-        let trimmed = String(prefix.reversed().drop(while: \.isWhitespace).reversed())
-        var draft = AppSettings.shared.sanitizeSecretsLocally ? SecretSanitizer.sanitize(trimmed).sanitized : trimmed
+        var draft = prefix
+        while draft.last?.isWhitespace == true { draft.removeLast() }
         var regenerated = ""
         var grammar: String?
         if context.precedingText.last?.isWhitespace != true,
@@ -149,10 +138,14 @@ public struct PromptBuilder {
             // Keep paragraph breaks in the prefill. Regenerating a newline
             // would be removed by stream cleanup (or hit the double-newline
             // stop sequence), hiding completions for the first word of a line.
-            let before = String(draft[..<wordRange.lowerBound].reversed()
-                .drop(while: { $0 == " " || $0 == "\t" }).reversed())
-            regenerated = String(draft.dropFirst(before.count))
-            draft = before
+            var start = wordRange.lowerBound
+            while start > draft.startIndex {
+                let previous = draft.index(before: start)
+                guard draft[previous] == " " || draft[previous] == "\t" else { break }
+                start = previous
+            }
+            regenerated = String(draft[start...])
+            draft.removeSubrange(start...)
             // Short function words and pronouns must stay whole: "on" must not
             // become "once", nor "I" become "I'm" just because space was omitted.
             let wholeWords: Set<String> = ["i", "you", "he", "she", "it", "we", "they", "that", "there", "who",
@@ -166,14 +159,19 @@ public struct PromptBuilder {
             // An append-only suggestion cannot move an existing space to put
             // punctuation before it. Ask for a word instead of "works , and".
             grammar = #"root ::= " "? [^\n\r \t,.;:!?'’] [^\n\r]*"#
+        } else if context.precedingText.last.map({ ".!?".contains($0) }) == true {
+            // A complete sentence often yields an immediate end-of-turn token.
+            // Require a new word with its own space, never a second full stop.
+            grammar = #"root ::= " " [^\n\r \t,.;:!?'’] [^\n\r]*"#
         }
         let messages = [
             ["role": "system", "content": buildSystemPrompt(context: context, includesDraft: true)],
-            ["role": "user", "content": "Draft: Could you please"],
-            ["role": "assistant", "content": "Could you please review the changes?"],
-            ["role": "user", "content": "Draft: The mobile menu should"],
-            ["role": "assistant", "content": "The mobile menu should collapse into a hamburger button."],
-            ["role": "user", "content": buildUserPrompt(context: context, continuationOnly: false)],
+            ["role": "user", "content": "Draft: i'll let you know as soon"],
+            ["role": "assistant", "content": "i'll let you know as soon as i can"],
+            // Demonstrate reusing a detail from the draft instead of inventing one.
+            ["role": "user", "content": "Draft: It moved from Tuesday to Friday. See you on"],
+            ["role": "assistant", "content": "It moved from Tuesday to Friday. See you on Friday."],
+            ["role": "user", "content": buildUserPrompt(context: context, draft: prefix, continuationOnly: false)],
             ["role": "assistant", "content": draft]
         ]
         return CompletionPrompt(messages: messages, regeneratedPrefix: regenerated, grammar: grammar)
@@ -195,6 +193,7 @@ public struct PromptBuilder {
     }
 
     static func stripModelControlText(_ raw: String) -> String {
+        guard raw.contains("<") else { return raw.trimmingCharacters(in: .newlines) }
         var text = raw
 
         // 1. Remove closed or unclosed thinking tags (<think>...</think>, <|thought|>...<turn|>, <|thought|>...<|thought|>)
@@ -219,11 +218,27 @@ public struct PromptBuilder {
         return text.trimmingCharacters(in: .newlines)
     }
 
+    /// Return nil while more words can arrive. If the limit cuts a phrase at
+    /// "and" or "for the", stop before it without changing the leading space.
+    static func finishAtWordLimit(_ text: String, maxWords: Int) -> String? {
+        guard maxWords > 0 else { return nil }
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard words.count >= maxWords else { return nil }
+        var count = maxWords
+        if count > 1, ["a", "an", "the", "my", "your", "his", "our", "their", "its"].contains(words[count - 1]) {
+            count -= 1
+            if count > 1, ["for", "of", "to", "with", "in", "on", "at"].contains(words[count - 1]) {
+                count -= 1
+            }
+        }
+        if count > 1, ["and", "or", "but"].contains(words[count - 1]) { count -= 1 }
+        return String(text[..<words[count - 1].endIndex])
+    }
+
     public static func cleanCompletionText(_ raw: String, precedingText: String, maxWords: Int = 12,
                                           truncated: Bool = false, preservesWordBoundary: Bool = false) -> String {
         var text = stripModelControlText(raw)
-
-        text = text.trimmingCharacters(in: .newlines)
+        guard !text.isEmpty else { return "" }
 
         // 2. Strip markdown code fences if wrapped
         var wasCodeBlock = false
@@ -260,7 +275,11 @@ public struct PromptBuilder {
         // A prediction may append words, but must not turn a complete pronoun
         // into a different word ("I" + "'m"). An apostrophe the user already
         // typed is different: "I'" + "m ready" remains a valid completion.
-        let lastWord = String(precedingText.split(whereSeparator: \.isWhitespace).last ?? "")
+        // Only the prompt's draft can be echoed. Avoid scanning an entire document
+        // for each word in a streaming response.
+        let draft = String(precedingText.suffix(draftLimit))
+        let draftWords = draft.split(whereSeparator: \.isWhitespace)
+        let lastWord = String(draftWords.last ?? "")
         let pronouns: Set<String> = ["i", "you", "he", "she", "it", "we", "they", "that", "there", "who"]
         if pronouns.contains(lastWord.lowercased()) {
             let contraction = #"['’](?:m|s|d|re|ve|ll)\b"#
@@ -271,15 +290,16 @@ public struct PromptBuilder {
 
         // 5. Strip the longest repeated suffix at a word boundary. Small local models
         // sometimes echo several words of the prompt before their continuation.
-        let trimmedPreceding = precedingText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedPreceding.isEmpty {
-            let words = trimmedPreceding.split(whereSeparator: \.isWhitespace).suffix(40).map(String.init)
-            for start in words.indices {
-                let repeated = words[start...].map(NSRegularExpression.escapedPattern(for:)).joined(separator: "\\s+")
-                if let range = text.range(of: "^\\s*" + repeated + "(?=\\s|$)", options: [.regularExpression, .caseInsensitive]) {
-                    text = String(text[range.upperBound...])
-                    break
-                }
+        let proposed = text.split(whereSeparator: \.isWhitespace)
+        let limit = min(40, draftWords.count, proposed.count)
+        // Compare actual words instead of compiling up to 40 increasingly
+        // long regular expressions per token. Keep the original join spacing.
+        for count in stride(from: limit, through: 1, by: -1) {
+            if proposed.prefix(count).elementsEqual(draftWords.suffix(count), by: {
+                $0.caseInsensitiveCompare($1) == .orderedSame
+            }) {
+                text = String(text[proposed[count - 1].endIndex...])
+                break
             }
         }
 
@@ -308,12 +328,22 @@ public struct PromptBuilder {
         func words(_ value: String) -> [String] {
             value.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
         }
-        let beforeWords = words(precedingText)
         let proposedWords = words(text)
+        // A chat model can switch speakers at a pause. Reject the opening
+        // word too so a streamed reply never briefly appears under the cursor.
+        if let boundary = draft.last(where: { !$0.isWhitespace }), "-–—.?!".contains(boundary),
+           let first = proposedWords.first,
+           ["yes", "no", "sure", "certainly", "absolutely", "indeed", "okay", "ok"].contains(first)
+            || proposedWords.starts(with: ["of", "course"])
+            || proposedWords.starts(with: ["thanks", "for", "sharing"])
+            || proposedWords.starts(with: ["i", "can", "help"])
+            || proposedWords.starts(with: ["as", "an", "ai"]) {
+            return ""
+        }
         if proposedWords.count >= 3 {
-            let opening = Array(proposedWords.prefix(3))
-            if beforeWords.count >= 3,
-               (0...(beforeWords.count - 3)).contains(where: { Array(beforeWords[$0..<($0 + 3)]) == opening }) {
+            let opening = proposedWords.prefix(3)
+            let beforeWords = words(draft)
+            if beforeWords.indices.contains(where: { beforeWords[$0...].starts(with: opening) }) {
                 return ""
             }
             var seen = Set<String>()
@@ -328,11 +358,10 @@ public struct PromptBuilder {
             text = String(text.drop(while: { $0 == " " || $0 == "\t" }))
         } else if !preservesWordBoundary && !wasCodeBlock && !text.isEmpty && text.first?.isLetter == true && !precedingText.isEmpty {
             // Add leading space if starting a new word after a completed word
-            let lastPrecedingWord = String(precedingText.split(whereSeparator: \.isWhitespace).last ?? "")
             let completesTypedApostrophe = precedingText.last.map { "'’".contains($0) } == true
                 && text.range(of: #"^(?:m|s|d|re|ve|ll|t)\b"#, options: .regularExpression) != nil
             if !completesTypedApostrophe && (precedingText.last?.isLetter != true ||
-                !OfflinePredictor.isLikelyPartialWordContinuation(stem: lastPrecedingWord, continuation: text)) {
+                !OfflinePredictor.isLikelyPartialWordContinuation(stem: lastWord, continuation: text)) {
                 text = " " + text
             }
         }

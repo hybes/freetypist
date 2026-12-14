@@ -5,14 +5,16 @@ public enum AIProviderType: String, CaseIterable, Identifiable, Codable, Sendabl
     case localEmbedded = "On-Device Engine (Local Metal)"
     case ollama = "Ollama (Local)"
     case mock = "Built-in Instant Predictor"
+    case tailscale = "Ollama over Tailscale"
 
     public var id: String { rawValue }
 
-    public var defaultBaseURL: String {
+    var title: String {
         switch self {
-        case .localEmbedded: return "http://127.0.0.1:58855/v1"
-        case .ollama: return "http://127.0.0.1:11434"
-        case .mock: return ""
+        case .localEmbedded: "On this Mac"
+        case .mock: "Built-in predictor"
+        case .ollama: "Ollama on this Mac"
+        case .tailscale: "Tailscale"
         }
     }
 
@@ -21,12 +23,10 @@ public enum AIProviderType: String, CaseIterable, Identifiable, Codable, Sendabl
         case .localEmbedded: return "default"
         case .ollama: return "qwen2.5:1.5b"
         case .mock: return "offline-predictive"
+        case .tailscale: return ""
         }
     }
 
-    public var requiresAPIKey: Bool {
-        return false
-    }
 }
 
 public enum CompletionLengthPreset: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -37,6 +37,16 @@ public enum CompletionLengthPreset: String, CaseIterable, Identifiable, Codable,
     case ultraLong = "Ultra Long (~ 10–15 words)"
 
     public var id: String { rawValue }
+
+    var lengthLabel: String {
+        switch self {
+        case .short: "1–2 words"
+        case .medium: "2–4 words"
+        case .long: "4–7 words"
+        case .veryLong: "7–10 words"
+        case .ultraLong: "10–15 words"
+        }
+    }
 
     public var maxTokens: Int {
         switch self {
@@ -103,13 +113,13 @@ public enum TonePreset: String, CaseIterable, Identifiable, Codable, Sendable {
     public var promptInstruction: String {
         switch self {
         case .natural:
-            return "Write in a natural, balanced voice matching the preceding text."
+            return ""
         case .professional:
             return "Use clear, professional, respectful, and well-structured business language."
         case .casual:
             return "Keep it relaxed, friendly, and conversational with natural phrasing."
         case .concise:
-            return "Be extremely concise, eliminating filler words and getting straight to the point."
+            return "Keep it brief."
         case .technical:
             return "Use precise technical terminology, exact syntax, and standard engineering terminology."
         case .bulletPoints:
@@ -133,6 +143,8 @@ public struct AppRule: Identifiable, Codable, Equatable, Sendable {
     public var disableAutocorrect: Bool
     public var stopRecordingWriting: Bool
     public var disableMidLineCompletions: Bool
+    // Optional for rules saved before Tailscale support.
+    public var localOnly: Bool?
 
     public init(
         bundleIdentifier: String,
@@ -159,15 +171,20 @@ public struct AppRule: Identifiable, Codable, Equatable, Sendable {
 
 public final class AppSettings: ObservableObject, @unchecked Sendable {
     public static let shared = AppSettings()
+    static let defaultStyle = "Match the tone, wording and capitalisation of what I type."
+    private static let previousDefaultStyle = "Write in a friendly, professional and empathetic voice. Keep your sentences short, concise and readable."
 
     // General & Completion Settings (Cotypist GeneralSettingsPane)
     @Published public var isEnabled: Bool { didSet { save() } }
+    @Published public var playgroundOnly: Bool { didSet { save() } }
     @Published public var launchAtLogin: Bool { didSet { save() } }
     @Published public var showWordCountInMenuBar: Bool { didSet { save() } }
     @Published public var completionLength: CompletionLengthPreset { didSet { save() } }
     @Published public var enableMidLineCompletions: Bool { didSet { save() } }
     @Published public var hideCompletionsOnSuspectedTypo: Bool { didSet { save() } }
     @Published public var showSuggestedTypoFixes: Bool { didSet { save() } }
+    @Published public var requestCompletionShortcutEnabled: Bool { didSet { save() } }
+    @Published public var recordUsageStatistics: Bool { didSet { save() } }
     @Published public var paragraphSpellingShortcutEnabled: Bool { didSet { save() } }
     @Published public var debounceMs: Int { didSet { save() } }
     @Published public var minTriggerCharacters: Int { didSet { save() } }
@@ -180,8 +197,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
 
     // Model, AI Provider & Granular Sampling / Hardware Controls
     @Published public var activeProvider: AIProviderType { didSet { save() } }
-    @Published public var baseURL: String { didSet { save() } }
-    @Published public var apiKey: String { didSet { save() } }
+    @Published public var tailscalePeerID: String { didSet { save() } }
+    @Published public var tailscalePeerName: String { didSet { save() } }
     @Published public var modelName: String { didSet { save() } }
     @Published public var maxTokens: Int { didSet { save() } }
     @Published public var temperature: Double { didSet { save() } }
@@ -203,7 +220,13 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     @Published public var recordUnacceptedWriting: Bool { didSet { save() } }
     @Published public var personalDictionary: [String: String] { didSet { save() } }
     @Published public var learnSpellingPreferences: Bool { didSet { save() } }
-    @Published public private(set) var spellingFeedback: [String: SpellingFeedback] { didSet { save() } }
+    @Published public private(set) var spellingFeedback: [String: SpellingFeedback] {
+        didSet {
+            if let data = try? JSONEncoder().encode(spellingFeedback) {
+                defaults.set(data, forKey: "ft_spellingFeedback")
+            }
+        }
+    }
     @Published public private(set) var rememberedSpellings: Set<String> { didSet { save() } }
 
     // Slash Commands & Dynamic Snippets (Power-User Extra)
@@ -257,6 +280,7 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         self.defaults = defaults
 
         self.isEnabled = defaults.object(forKey: "ft_isEnabled") as? Bool ?? true
+        self.playgroundOnly = defaults.bool(forKey: "ft_setupPlaygroundOnly")
         self.launchAtLogin = defaults.object(forKey: "ft_launchAtLogin") as? Bool ?? false
         self.showWordCountInMenuBar = defaults.object(forKey: "ft_showWordCountInMenuBar") as? Bool ?? true
 
@@ -265,6 +289,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         self.enableMidLineCompletions = defaults.object(forKey: "ft_enableMidLineCompletions") as? Bool ?? true
         self.hideCompletionsOnSuspectedTypo = defaults.object(forKey: "ft_hideOnTypo") as? Bool ?? true
         self.showSuggestedTypoFixes = defaults.object(forKey: "ft_showTypoFixes") as? Bool ?? true
+        self.requestCompletionShortcutEnabled = defaults.object(forKey: "ft_requestCompletionShortcutEnabled") as? Bool ?? true
+        self.recordUsageStatistics = defaults.object(forKey: "ft_recordUsageStatistics") as? Bool ?? true
         self.paragraphSpellingShortcutEnabled = defaults.object(forKey: "ft_paragraphSpellingShortcutEnabled") as? Bool ?? true
 
         self.debounceMs = defaults.object(forKey: "ft_debounceMs") as? Int ?? 80
@@ -279,10 +305,14 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
 
         let providerRaw = defaults.string(forKey: "ft_activeProvider") ?? AIProviderType.localEmbedded.rawValue
         let provider = AIProviderType(rawValue: providerRaw) ?? .localEmbedded
-        self.activeProvider = provider
-        self.baseURL = defaults.string(forKey: "ft_baseURL") ?? provider.defaultBaseURL
-        self.apiKey = defaults.string(forKey: "ft_apiKey") ?? ""
-        self.modelName = defaults.string(forKey: "ft_modelName") ?? provider.defaultModel
+        let peerID = defaults.string(forKey: "ft_tailscalePeerID") ?? ""
+        let peerName = defaults.string(forKey: "ft_tailscalePeerName") ?? ""
+        let model = defaults.string(forKey: "ft_modelName") ?? provider.defaultModel
+        let completeSelection = !peerID.isEmpty && !peerName.isEmpty && !model.isEmpty
+        self.activeProvider = provider == .tailscale && !completeSelection ? .localEmbedded : provider
+        self.tailscalePeerID = provider == .tailscale && completeSelection ? peerID : ""
+        self.tailscalePeerName = provider == .tailscale && completeSelection ? peerName : ""
+        self.modelName = model
         self.maxTokens = defaults.object(forKey: "ft_maxTokens") as? Int ?? 24
         self.temperature = defaults.object(forKey: "ft_temperature") as? Double ?? 0.1
         self.topP = defaults.object(forKey: "ft_topP") as? Double ?? 0.90
@@ -294,15 +324,17 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         self.kvCacheQuantization = defaults.string(forKey: "ft_kvCacheQuant") ?? "q8_0"
         self.selectedLoRAAdapterPath = defaults.string(forKey: "ft_selectedLoRA") ?? ""
 
-        self.personaDescription = defaults.string(forKey: "ft_personaDescription") ?? "Write in a friendly, professional and empathetic voice. Keep your sentences short, concise and readable."
+        let savedStyle = defaults.string(forKey: "ft_personaDescription") ?? Self.defaultStyle
+        self.personaDescription = savedStyle == Self.previousDefaultStyle ? Self.defaultStyle : savedStyle
         let toneRaw = defaults.string(forKey: "ft_selectedTone") ?? TonePreset.natural.rawValue
         self.selectedTone = TonePreset(rawValue: toneRaw) ?? .natural
         self.customToneInstructions = defaults.string(forKey: "ft_customToneInstructions") ?? ""
 
         let strengthRaw = defaults.string(forKey: "ft_personalizationStrength") ?? PersonalizationStrength.strong.rawValue
         self.personalizationStrength = PersonalizationStrength(rawValue: strengthRaw) ?? .strong
-        self.recordWritingForPersonalization = defaults.object(forKey: "ft_recordWriting") as? Bool ?? true
-        self.recordUnacceptedWriting = defaults.object(forKey: "ft_recordUnaccepted") as? Bool ?? true
+        // Older versions saved both defaults as true even if the user never opted in.
+        self.recordWritingForPersonalization = defaults.bool(forKey: "ft_recordWritingOptIn")
+        self.recordUnacceptedWriting = defaults.bool(forKey: "ft_recordUnacceptedOptIn")
         self.learnSpellingPreferences = defaults.object(forKey: "ft_learnSpellingPreferences") as? Bool ?? true
         self.spellingFeedback = defaults.data(forKey: "ft_spellingFeedback")
             .flatMap { try? JSONDecoder().decode([String: SpellingFeedback].self, from: $0) } ?? [:]
@@ -331,12 +363,12 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         ]
 
         self.useClipboardContext = defaults.object(forKey: "ft_useClipboardContext") as? Bool ?? false
-        self.useWindowEnvironmentContext = defaults.object(forKey: "ft_useWindowContext") as? Bool ?? true
+        self.useWindowEnvironmentContext = defaults.bool(forKey: "ft_windowTitleOptIn")
         self.readSurroundingWindowText = defaults.object(forKey: "ft_readSurroundingWindowText") as? Bool ?? false
         self.trackCrossAppContext = defaults.object(forKey: "ft_trackCrossAppContext") as? Bool ?? false
         self.trackMultiClipboardHistory = defaults.object(forKey: "ft_trackMultiClipboardHistory") as? Bool ?? false
         self.includeSystemAndUserMetadata = defaults.object(forKey: "ft_includeSystemMetadata") as? Bool ?? false
-        self.sanitizeSecretsLocally = defaults.object(forKey: "ft_sanitizeSecretsLocally") as? Bool ?? false
+        self.sanitizeSecretsLocally = defaults.object(forKey: "ft_redactSecrets") as? Bool ?? true
 
         self.enableEmojiSuggestions = defaults.object(forKey: "ft_enableEmoji_v3") as? Bool ?? true
         self.suggestEmojiFromEmoticons = defaults.object(forKey: "ft_emojiEmoticons_v3") as? Bool ?? false
@@ -381,12 +413,15 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
 
     public func save() {
         defaults.set(isEnabled, forKey: "ft_isEnabled")
+        defaults.set(playgroundOnly, forKey: "ft_setupPlaygroundOnly")
         defaults.set(launchAtLogin, forKey: "ft_launchAtLogin")
         defaults.set(showWordCountInMenuBar, forKey: "ft_showWordCountInMenuBar")
         defaults.set(completionLength.rawValue, forKey: "ft_completionLength")
         defaults.set(enableMidLineCompletions, forKey: "ft_enableMidLineCompletions")
         defaults.set(hideCompletionsOnSuspectedTypo, forKey: "ft_hideOnTypo")
         defaults.set(showSuggestedTypoFixes, forKey: "ft_showTypoFixes")
+        defaults.set(requestCompletionShortcutEnabled, forKey: "ft_requestCompletionShortcutEnabled")
+        defaults.set(recordUsageStatistics, forKey: "ft_recordUsageStatistics")
         defaults.set(paragraphSpellingShortcutEnabled, forKey: "ft_paragraphSpellingShortcutEnabled")
         defaults.removeObject(forKey: "ft_correctSentenceOnEnter")
 
@@ -400,8 +435,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         defaults.set(autoSpaceAfterAccept, forKey: "ft_autoSpaceAfterAccept")
 
         defaults.set(activeProvider.rawValue, forKey: "ft_activeProvider")
-        defaults.set(baseURL, forKey: "ft_baseURL")
-        defaults.set(apiKey, forKey: "ft_apiKey")
+        defaults.set(tailscalePeerID, forKey: "ft_tailscalePeerID")
+        defaults.set(tailscalePeerName, forKey: "ft_tailscalePeerName")
         defaults.set(modelName, forKey: "ft_modelName")
         defaults.set(maxTokens, forKey: "ft_maxTokens")
         defaults.set(temperature, forKey: "ft_temperature")
@@ -418,25 +453,22 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         defaults.set(selectedTone.rawValue, forKey: "ft_selectedTone")
         defaults.set(customToneInstructions, forKey: "ft_customToneInstructions")
         defaults.set(personalizationStrength.rawValue, forKey: "ft_personalizationStrength")
-        defaults.set(recordWritingForPersonalization, forKey: "ft_recordWriting")
-        defaults.set(recordUnacceptedWriting, forKey: "ft_recordUnaccepted")
+        defaults.set(recordWritingForPersonalization, forKey: "ft_recordWritingOptIn")
+        defaults.set(recordUnacceptedWriting, forKey: "ft_recordUnacceptedOptIn")
         defaults.set(personalDictionary, forKey: "ft_personalDictionary")
         defaults.set(learnSpellingPreferences, forKey: "ft_learnSpellingPreferences")
-        if let data = try? JSONEncoder().encode(spellingFeedback) {
-            defaults.set(data, forKey: "ft_spellingFeedback")
-        }
         defaults.set(rememberedSpellings.sorted(), forKey: "ft_rememberedSpellings")
 
         defaults.set(enableSlashCommands, forKey: "ft_enableSlashCommands")
         defaults.set(slashCommands, forKey: "ft_slashCommands_v2")
 
         defaults.set(useClipboardContext, forKey: "ft_useClipboardContext")
-        defaults.set(useWindowEnvironmentContext, forKey: "ft_useWindowContext")
+        defaults.set(useWindowEnvironmentContext, forKey: "ft_windowTitleOptIn")
         defaults.set(readSurroundingWindowText, forKey: "ft_readSurroundingWindowText")
         defaults.set(trackCrossAppContext, forKey: "ft_trackCrossAppContext")
         defaults.set(trackMultiClipboardHistory, forKey: "ft_trackMultiClipboardHistory")
         defaults.set(includeSystemAndUserMetadata, forKey: "ft_includeSystemMetadata")
-        defaults.set(sanitizeSecretsLocally, forKey: "ft_sanitizeSecretsLocally")
+        defaults.set(sanitizeSecretsLocally, forKey: "ft_redactSecrets")
 
         defaults.set(enableEmojiSuggestions, forKey: "ft_enableEmoji_v3")
         defaults.set(suggestEmojiFromEmoticons, forKey: "ft_emojiEmoticons_v3")
@@ -517,7 +549,13 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
 
     public func mergeImportedAppRule(_ rule: AppRule) {
         if let idx = appRules.firstIndex(where: { $0.bundleIdentifier.lowercased() == rule.bundleIdentifier.lowercased() }) {
-            appRules[idx] = rule
+            var merged = rule
+            // An import must never weaken an existing privacy choice.
+            let existing = appRules[idx]
+            merged.isExcluded = existing.isExcluded || rule.isExcluded
+            merged.stopRecordingWriting = existing.stopRecordingWriting || rule.stopRecordingWriting
+            if existing.localOnly == true { merged.localOnly = true }
+            appRules[idx] = merged
         } else {
             appRules.append(rule)
         }
@@ -525,6 +563,7 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     }
 
     public func isAppExcluded(bundleIdentifier: String?) -> Bool {
+        if playgroundOnly && bundleIdentifier != "com.freetypist.playground" { return true }
         if let until = pausedUntilDate, Date() < until {
             return true
         }
@@ -539,6 +578,20 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         return r.isExcluded || r.stopRecordingWriting
     }
 
+    func provider(for bundleIdentifier: String?) -> AIProviderType {
+        if activeProvider == .tailscale {
+            guard let bundleIdentifier, !bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  rule(for: bundleIdentifier)?.localOnly != true else { return .mock }
+        }
+        return activeProvider
+    }
+
+    func canUseWritingHistory(in bundleIdentifier: String?) -> Bool {
+        guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return false }
+        return activeProvider != .tailscale && bundleIdentifier != "com.freetypist.playground"
+            && !isAppRecordingExcluded(bundleIdentifier: bundleIdentifier)
+    }
+
     public func effectiveTone(for bundleIdentifier: String?) -> TonePreset {
         if let r = rule(for: bundleIdentifier), let tone = r.customTone {
             return tone
@@ -548,11 +601,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
 
     public func effectiveCustomInstructions(for bundleIdentifier: String?) -> String {
         var parts: [String] = []
-        if !personaDescription.isEmpty {
+        if !personaDescription.isEmpty && personaDescription != Self.defaultStyle {
             parts.append(personaDescription)
-        }
-        if !customToneInstructions.isEmpty {
-            parts.append(customToneInstructions)
         }
         if let r = rule(for: bundleIdentifier), !r.customInstructions.isEmpty {
             parts.append("App-specific instructions (\(r.appName)): \(r.customInstructions)")

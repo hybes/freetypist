@@ -1,6 +1,7 @@
 import Cocoa
 import SwiftUI
 import Combine
+import CryptoKit
 
 @MainActor
 public final class LocalModelManager: ObservableObject {
@@ -24,6 +25,7 @@ public final class LocalModelManager: ObservableObject {
     private let memoryGB: Int
     private let sessionConfiguration: URLSessionConfiguration
     private var downloadTask: URLSessionDownloadTask?
+    private var verificationTask: Task<Void, Error>?
     private var downloadSession: URLSession?
     private var downloadID: UUID?
     private var downloadDelegate: InternalDownloadDelegate?
@@ -49,7 +51,7 @@ public final class LocalModelManager: ObservableObject {
     }
 
     init(models: [LocalModelInfo] = LocalModelInfo.catalog, directory: URL? = nil,
-         sessionConfiguration: URLSessionConfiguration = .default, defaults: UserDefaults = AppStorage.defaults,
+         sessionConfiguration: URLSessionConfiguration = .ephemeral, defaults: UserDefaults = AppStorage.defaults,
          memoryGB: Int = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))) {
         precondition(!models.isEmpty)
         self.userDefaults = defaults
@@ -75,12 +77,44 @@ public final class LocalModelManager: ObservableObject {
         }
     }
 
-    /// Verifies that a `.gguf` file starts with the standard 4-byte ASCII `"GGUF"` magic header (`0x47 0x47 0x55 0x46`)
+    /// Startup scans only check the header. Hash new downloads before installing them.
     public nonisolated static func isValidStandardGGUF(atPath path: String) -> Bool {
         guard let handle = FileHandle(forReadingAtPath: path) else { return false }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 4), data.count == 4 else { return false }
-        return data[0] == 0x47 && data[1] == 0x47 && data[2] == 0x55 && data[3] == 0x46
+        return hasGGUFHeader(handle)
+    }
+
+    private nonisolated static func hasGGUFHeader(_ handle: FileHandle) -> Bool {
+        (try? handle.read(upToCount: 4)) == Data("GGUF".utf8)
+    }
+
+    enum VerificationError: String, LocalizedError {
+        case invalid = "Download failed. Choose another model."
+        case incomplete = "Download incomplete. Try again."
+        case mismatch = "Model verification failed. Try again."
+
+        var errorDescription: String? { rawValue }
+    }
+
+    nonisolated static func verifyDownload(at file: URL, model: LocalModelInfo) throws {
+        try Task.checkCancellation()
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard hasGGUFHeader(handle) else { throw VerificationError.invalid }
+        guard try handle.seekToEnd() == model.expectedSizeBytes else { throw VerificationError.incomplete }
+        guard let expected = model.expectedSHA256 else { return }
+
+        try handle.seek(toOffset: 0)
+        var hash = SHA256()
+        while true {
+            try Task.checkCancellation()
+            // Bound memory even when hashing a multi-GB model in a single task.
+            let chunk = try autoreleasepool { try handle.read(upToCount: 1_048_576) }
+            guard let chunk, !chunk.isEmpty else { break }
+            hash.update(data: chunk)
+        }
+        let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard actual == expected else { throw VerificationError.mismatch }
     }
 
     public func scanLocalModels() {
@@ -113,8 +147,6 @@ public final class LocalModelManager: ObservableObject {
         }
 
         self.downloadedModelPaths = found
-
-
     }
 
     public func isModelDownloaded(_ model: LocalModelInfo) -> Bool {
@@ -144,99 +176,56 @@ public final class LocalModelManager: ObservableObject {
         let id = UUID()
         self.downloadID = id
         self.isDownloading = true
-        self.downloadProgress = 0.02
-        self.downloadStatusMessage = "Starting download of \(model.name) (\(model.sizeText))..."
+        self.downloadProgress = 0
+        self.downloadStatusMessage = "Connecting…"
 
-        let expectedBytes = model.expectedSizeBytes
+        let destination = freeTypistModelsDirectory.appendingPathComponent(model.filename)
         let delegate = InternalDownloadDelegate(
             onProgress: { [weak self] written, total in
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.downloadID == id else { return }
-                    let effectiveTotal = total > 0 ? total : expectedBytes
-                    let progress = min(max(Double(written) / Double(max(1, effectiveTotal)), 0.02), 0.99)
-                    let mbDownloaded = Double(written) / (1024 * 1024)
-                    let mbTotal = Double(effectiveTotal) / (1024 * 1024)
+                    guard let self, self.downloadID == id, self.verificationTask == nil else { return }
+                    let expected = total > 0 ? total : model.expectedSizeBytes
+                    let progress = min(Double(written) / Double(max(1, expected)), 1)
                     self.downloadProgress = progress
                     self.downloadStatusMessage = String(
-                        format: "Downloading %@: %.1f MB / %.0f MB (%.0f%%)",
-                        model.name,
-                        mbDownloaded,
-                        mbTotal,
-                        progress * 100
+                        format: "%.1f MB of %.0f MB (%.0f%%)",
+                        Double(written) / 1_000_000, Double(expected) / 1_000_000, progress * 100
                     )
                 }
             },
             onFinish: { [weak self] location, statusCode in
+                guard (200...299).contains(statusCode) else {
+                    Task { @MainActor [weak self] in
+                        self?.failDownload(id: id, message: "Download failed (HTTP \(statusCode)). Try again.")
+                    }
+                    return
+                }
+                // URLSession deletes its file when the delegate returns. Stage it outside
+                // the model scan, on the destination volume for an atomic installation.
                 let fm = FileManager.default
-                let tempCopy = fm.temporaryDirectory.appendingPathComponent("ft_dl_\(UUID().uuidString).gguf")
-                try? fm.removeItem(at: tempCopy)
-                let movedTemp = (try? fm.moveItem(at: location, to: tempCopy)) != nil
-
-                Task { @MainActor [weak self] in
-                    defer { try? FileManager.default.removeItem(at: tempCopy) }
-                    guard let self = self, self.downloadID == id else { return }
-                    defer { self.finishDownloadSession() }
-
-                    if !(200...299).contains(statusCode) {
-                        self.isDownloading = false
-                        self.downloadProgress = 0.0
-                        self.downloadStatusMessage = "Download failed (HTTP \(statusCode)). Please try another model."
-                        self.downloadError = self.downloadStatusMessage
-                        self.downloadID = nil
-                        return
-                    }
-
-                    guard movedTemp, Self.isValidStandardGGUF(atPath: tempCopy.path) else {
-                        self.isDownloading = false
-                        self.downloadProgress = 0.0
-                        self.downloadStatusMessage = "Downloaded file was not a valid GGUF model."
-                        self.downloadError = self.downloadStatusMessage
-                        self.downloadID = nil
-                        return
-                    }
-
-                    let receivedBytes = (try? FileManager.default.attributesOfItem(atPath: tempCopy.path)[.size] as? NSNumber)?.int64Value ?? 0
-                    guard receivedBytes == model.expectedSizeBytes else {
-                        self.downloadProgress = 0
-                        self.downloadStatusMessage = "Downloaded model was incomplete (\(receivedBytes) of \(model.expectedSizeBytes) bytes). Please retry."
-                        self.downloadError = self.downloadStatusMessage
-                        return
-                    }
-                    let targetURL = self.freeTypistModelsDirectory.appendingPathComponent(model.filename)
+                do {
+                    let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                             appropriateFor: destination, create: true)
+                    let file = staging.appendingPathComponent("model.partial")
                     do {
-                        if FileManager.default.fileExists(atPath: targetURL.path) {
-                            _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tempCopy)
-                        } else {
-                            try FileManager.default.moveItem(at: tempCopy, to: targetURL)
-                        }
-
-                        self.selectedModel = model
-                        self.scanLocalModels()
-                        self.isDownloading = false
-                        self.downloadProgress = 1.0
-                        self.downloadStatusMessage = "\(model.name) downloaded and ready."
-                        self.downloadID = nil
-
-                        if AppSettings.shared.activeProvider == .localEmbedded {
-                            LocalInferenceService.shared.startServer(for: targetURL.path)
-                        }
+                        try fm.moveItem(at: location, to: file)
                     } catch {
-                        self.isDownloading = false
-                        self.downloadStatusMessage = "Error saving model: \(error.localizedDescription)"
-                        self.downloadError = self.downloadStatusMessage
+                        try? fm.removeItem(at: staging)
+                        throw error
+                    }
+                    Task { @MainActor [weak self] in
+                        defer { try? fm.removeItem(at: staging) }
+                        await self?.verifyAndInstall(file, to: destination, model: model, id: id)
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in
+                        self?.failDownload(id: id, message: "Couldn’t save the model. Check available space.")
                     }
                 }
             },
             onError: { [weak self] error in
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.downloadID == id else { return }
-                    if let err = error as NSError?, err.code != NSURLErrorCancelled {
-                        self.isDownloading = false
-                        self.downloadProgress = 0.0
-                        self.downloadStatusMessage = "Download failed: \(err.localizedDescription)"
-                        self.downloadError = self.downloadStatusMessage
-                        self.finishDownloadSession()
-                    }
+                    self?.failDownload(id: id, message: "Download failed. \(error.localizedDescription)")
                 }
             }
         )
@@ -255,7 +244,48 @@ public final class LocalModelManager: ObservableObject {
         task.resume()
     }
 
+    private func verifyAndInstall(_ file: URL, to destination: URL, model: LocalModelInfo, id: UUID) async {
+        guard downloadID == id else { return }
+        let verification = Task.detached(priority: .utility) {
+            try Self.verifyDownload(at: file, model: model)
+        }
+        verificationTask = verification
+        downloadProgress = 1
+        downloadStatusMessage = "Verifying…"
+        do {
+            try await verification.value
+            // Cancellation and starting another download both invalidate this result.
+            guard downloadID == id else { return }
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destination.path) {
+                _ = try fm.replaceItemAt(destination, withItemAt: file)
+            } else {
+                try fm.moveItem(at: file, to: destination)
+            }
+            selectedModel = model
+            scanLocalModels()
+            downloadStatusMessage = "\(model.name) downloaded."
+            finishDownloadSession()
+            if AppSettings.shared.activeProvider == .localEmbedded {
+                LocalInferenceService.shared.startServer(for: destination.path)
+            }
+        } catch {
+            let message = (error as? VerificationError)?.rawValue ?? "Couldn’t save the model. Check available space."
+            failDownload(id: id, message: message)
+        }
+    }
+
+    private func failDownload(id: UUID, message: String) {
+        guard downloadID == id else { return }
+        downloadProgress = 0
+        downloadStatusMessage = message
+        downloadError = message
+        finishDownloadSession()
+    }
+
     private func finishDownloadSession() {
+        verificationTask?.cancel()
+        verificationTask = nil
         downloadSession?.finishTasksAndInvalidate()
         downloadSession = nil
         downloadTask = nil
@@ -266,15 +296,10 @@ public final class LocalModelManager: ObservableObject {
 
     public func cancelDownload() {
         downloadTask?.cancel()
-        downloadSession?.invalidateAndCancel()
-        downloadTask = nil
-        downloadSession = nil
-        isDownloading = false
-        downloadProgress = 0.0
+        finishDownloadSession()
+        downloadProgress = 0
         downloadStatusMessage = "Download cancelled."
         downloadError = nil
-        downloadID = nil
-        downloadDelegate = nil
     }
 }
 
@@ -282,12 +307,12 @@ public final class LocalModelManager: ObservableObject {
 final class InternalDownloadDelegate: NSObject, URLSessionDownloadDelegate, Sendable {
     private let onProgress: @Sendable (Int64, Int64) -> Void
     private let onFinish: @Sendable (URL, Int) -> Void
-    private let onError: @Sendable (Error?) -> Void
+    private let onError: @Sendable (Error) -> Void
 
     init(
         onProgress: @escaping @Sendable (Int64, Int64) -> Void,
         onFinish: @escaping @Sendable (URL, Int) -> Void,
-        onError: @escaping @Sendable (Error?) -> Void
+        onError: @escaping @Sendable (Error) -> Void
     ) {
         self.onProgress = onProgress
         self.onFinish = onFinish

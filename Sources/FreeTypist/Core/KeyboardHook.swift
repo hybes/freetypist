@@ -1,4 +1,5 @@
 import Cocoa
+import Carbon
 import CoreGraphics
 import Foundation
 
@@ -7,13 +8,12 @@ public final class KeyboardHook: @unchecked Sendable {
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var globalKeyMonitor: Any?
     private var workspaceObserver: NSObjectProtocol?
+    var isMonitoring: Bool { eventTap != nil || workspaceObserver != nil }
     public var isRunning: Bool {
         guard let eventTap else { return false }
         return CGEvent.tapIsEnabled(tap: eventTap)
     }
-    private let typingBuffer = TypingBuffer()
     private var lastFieldHash: UInt?
     private var sentenceCorrectionInProgress = false
     private var contextRefreshTask: Task<Void, Never>?
@@ -27,7 +27,6 @@ public final class KeyboardHook: @unchecked Sendable {
 
     public func start() {
         setupWorkspaceObserver()
-        setupGlobalFallbackMonitor()
         if AccessibilityService.isAccessibilityGranted() { tryStartEventTap() }
 
         // PermissionManager owns authorisation monitoring and reconnects.
@@ -76,7 +75,7 @@ public final class KeyboardHook: @unchecked Sendable {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.typingBuffer.reset()
+            self?.lastFieldHash = nil
             self?.contextRefreshTask?.cancel()
             MainActor.assumeIsolated {
                 AccessibilityService.shared.cancelPendingInsertion()
@@ -90,33 +89,11 @@ public final class KeyboardHook: @unchecked Sendable {
         }
     }
 
-    private func setupGlobalFallbackMonitor() {
-        guard globalKeyMonitor == nil else { return }
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self = self else { return }
-            // Only use fallback monitor when CGEventTap isn't active
-            guard !self.isRunning, AccessibilityService.isAccessibilityGranted(), AppSettings.shared.isEnabled else { return }
-            if AccessibilityService.shared.isPerformingSyntheticInsertion { return }
-            if self.isTypingInFreeTypist() { return }
-            if let cgEvent = event.cgEvent {
-                if cgEvent.getIntegerValueField(.eventSourceUserData) == AccessibilityService.syntheticEventMarker {
-                    return
-                }
-                self.typingBuffer.handle(event: cgEvent)
-            }
-            self.scheduleContextRefresh()
-        }
-    }
-
     public func stop() {
         contextRefreshTask?.cancel()
         if let obs = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             workspaceObserver = nil
-        }
-        if let mon = globalKeyMonitor {
-            NSEvent.removeMonitor(mon)
-            globalKeyMonitor = nil
         }
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -152,7 +129,6 @@ public final class KeyboardHook: @unchecked Sendable {
                 CompletionEngine.shared.dismiss()
                 GhostOverlayPanel.shared.invalidateCaretPosition()
             }
-            typingBuffer.reset()
             lastFieldHash = nil
         }
         guard type == .keyDown else {
@@ -171,12 +147,27 @@ public final class KeyboardHook: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
+        let settings = AppSettings.shared
+        let frontBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        guard settings.isEnabled, !IsSecureEventInputEnabled(),
+              !settings.isAppExcluded(bundleIdentifier: frontBundleId) else {
+            contextRefreshTask?.cancel()
+            lastFieldHash = nil
+            MainActor.assumeIsolated {
+                CompletionEngine.shared.dismiss()
+                GhostOverlayPanel.shared.invalidateCaretPosition()
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
-        let paragraphShortcut = WritingShortcut.checksParagraph(keyCode: UInt16(keyCode),
-            modifiers: NSEvent.ModifierFlags(rawValue: UInt(flags.rawValue)))
-            && AppSettings.shared.paragraphSpellingShortcutEnabled
-        if paragraphShortcut && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
+        let modifiers = NSEvent.ModifierFlags(rawValue: UInt(flags.rawValue))
+        let paragraphShortcut = settings.paragraphSpellingShortcutEnabled
+            && WritingShortcut.checksParagraph(keyCode: UInt16(keyCode), modifiers: modifiers)
+        let completionShortcut = settings.requestCompletionShortcutEnabled
+            && WritingShortcut.requestsCompletion(keyCode: UInt16(keyCode), modifiers: modifiers)
+        if (paragraphShortcut || completionShortcut) && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
         MainActor.assumeIsolated {
             AccessibilityService.shared.cancelPendingInsertion()
             ReplacementFeedback.shared.clear()
@@ -184,17 +175,21 @@ public final class KeyboardHook: @unchecked Sendable {
         // Sending a message or inserting a newline must never depend on a spelling check.
         if [36, 76].contains(keyCode) {
             contextRefreshTask?.cancel()
-            typingBuffer.reset()
             MainActor.assumeIsolated { CompletionEngine.shared.dismiss() }
             return Unmanaged.passUnretained(event)
         }
+        if completionShortcut {
+            contextRefreshTask?.cancel()
+            let handled = MainActor.assumeIsolated { requestCompletionFromContext(force: true) }
+            return handled ? nil : Unmanaged.passUnretained(event)
+        }
         if paragraphShortcut {
+            contextRefreshTask?.cancel()
             let handled = MainActor.assumeIsolated { checkParagraphSpelling() }
             if handled { return nil }
         }
-        let hasActiveSuggestion = hasSuggestion() && AppSettings.shared.isEnabled
-        let frontBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let tabDisabledInApp = AppSettings.shared.rule(for: frontBundleId)?.disableTabKey ?? false
+        let hasActiveSuggestion = hasSuggestion()
+        let tabDisabledInApp = settings.rule(for: frontBundleId)?.disableTabKey ?? false
 
         // Tab accepts a suggestion; an unmodified backtick accepts its next word.
         let plainBacktick = keyCode == 50 && flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty
@@ -226,8 +221,16 @@ public final class KeyboardHook: @unchecked Sendable {
             return handled ? nil : Unmanaged.passUnretained(event)
         }
 
+        if keyCode == 53 || keyCode == 48 {
+            // A Tab passed through to the app can focus a different field.
+            // Never treat its existing text as newly typed input.
+            contextRefreshTask?.cancel()
+            MainActor.assumeIsolated { CompletionEngine.shared.dismiss() }
+            return Unmanaged.passUnretained(event)
+        }
+
         if flags.contains(.maskCommand) || flags.contains(.maskControl) {
-            typingBuffer.handleCommandKey(keyCode: keyCode)
+            contextRefreshTask?.cancel()
             MainActor.assumeIsolated { CompletionEngine.shared.dismiss() }
             if [0, 6, 7, 9, 51, 123, 124, 125, 126].contains(keyCode) {
                 scheduleContextRefresh(caretMoved: (123...126).contains(keyCode) || keyCode == 0)
@@ -235,19 +238,21 @@ public final class KeyboardHook: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        typingBuffer.handle(event: event)
-
-        scheduleContextRefresh(caretMoved: (123...126).contains(keyCode))
+        let navigationKey = (123...126).contains(keyCode) || [115, 116, 119, 121].contains(keyCode)
+        scheduleContextRefresh(caretMoved: navigationKey)
 
         return Unmanaged.passUnretained(event)
     }
 
     private func scheduleContextRefresh(caretMoved: Bool = false) {
         contextRefreshTask?.cancel()
+        let inputTime = ContinuousClock.now
         contextRefreshTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            CompletionEngine.shared.cancelPendingPrediction()
+            do { try await Task.sleep(until: inputTime + .milliseconds(25), clock: .continuous) } catch { return }
             guard !Task.isCancelled, !AccessibilityService.shared.isPerformingSyntheticInsertion else { return }
-            self?.requestCompletionFromContext(caretMoved: caretMoved)
+            self?.requestCompletionFromContext(caretMoved: caretMoved, inputTime: inputTime)
         }
     }
 
@@ -271,7 +276,6 @@ public final class KeyboardHook: @unchecked Sendable {
             if let paragraph { result = await service.apply(paragraph, to: target) }
             else { result = await service.apply(edit, to: target) }
             if result == .applied {
-                self.typingBuffer.replace(with: edit.result.context.precedingText)
                 engine.commitAcceptance(acceptance)
                 MenuBarController.shared.rebuildMenu()
                 // The swallowed Tab produces no ordinary key event to request the next completion.
@@ -292,26 +296,29 @@ public final class KeyboardHook: @unchecked Sendable {
         let settings = AppSettings.shared
         let service = AccessibilityService.shared
         let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        guard settings.isEnabled, !sentenceCorrectionInProgress,
+        guard settings.isEnabled, !sentenceCorrectionInProgress, !IsSecureEventInputEnabled(),
               !settings.isAppExcluded(bundleIdentifier: bundle),
               settings.rule(for: bundle)?.disableAutocorrect != true,
               !service.isPerformingSyntheticInsertion,
-              service.getCurrentCaretInfo() != nil,
+              let caret = service.getCurrentCaretInfo(),
+              !SecretSanitizer.isPrivateWindow(caret.windowTitle),
               let target = service.captureTextTarget(), let snapshot = target.snapshot(),
+              snapshot.identity == caret.elementHash,
               let correction = SentenceSpellingCorrector.correction(in: snapshot,
                   ignoredWords: settings.rememberedSpellings,
                   feedback: settings.activeSpellingFeedback) else { return false }
         CompletionEngine.shared.dismiss()
-        if let caret = service.getCurrentCaretInfo(), caret.hasValidCaretRect {
-            GhostOverlayPanel.shared.updatePosition(caretScreenRect: caret.screenRect, fontSize: caret.estimatedFontSize)
+        if caret.hasValidCaretRect {
+            GhostOverlayPanel.shared.updatePosition(caret)
         }
         sentenceCorrectionInProgress = true
         Task { @MainActor in
             defer { self.sentenceCorrectionInProgress = false }
             let result = await service.apply(correction, to: target)
             if result == .applied {
-                self.typingBuffer.replace(with: correction.edit.result.context.precedingText)
-                settings.recordSpellingFeedback(correction.spellingPairs, accepted: true)
+                if !settings.isAppRecordingExcluded(bundleIdentifier: bundle) {
+                    settings.recordSpellingFeedback(correction.spellingPairs, accepted: true)
+                }
                 ReplacementFeedback.shared.show("Fixed \(correction.count) spelling \(correction.count == 1 ? "mistake" : "mistakes").")
             } else if result == .unsupported {
                 ReplacementFeedback.shared.show("Spelling changes could not be verified in this field.")
@@ -321,54 +328,41 @@ public final class KeyboardHook: @unchecked Sendable {
     }
 
     @MainActor
-    private func requestCompletionFromContext(caretMoved: Bool = false) {
-        guard !AccessibilityService.shared.isPerformingSyntheticInsertion else { return }
+    @discardableResult
+    private func requestCompletionFromContext(caretMoved: Bool = false, force: Bool = false,
+                                              inputTime: ContinuousClock.Instant = .now) -> Bool {
         let settings = AppSettings.shared
-        guard settings.isEnabled,
-              !settings.isAppExcluded(bundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else {
-            typingBuffer.reset()
-            CompletionEngine.shared.dismiss()
-            return
-        }
-        let bufferSnapshot = typingBuffer.snapshot()
-        let caretInfo = AccessibilityService.shared.getCurrentCaretInfo()
-
-        // Require a valid inline cursor rect on screen so we never show an unanchored floating modal at (0,0)
-        guard let caretInfo, caretInfo.hasValidCaretRect else {
-            trace(caretInfo == nil ? "No accessible text field" : "Text field has no valid caret bounds")
+        let service = AccessibilityService.shared
+        guard !service.isPerformingSyntheticInsertion else { return false }
+        // Acceptance needs a readable snapshot. Never reconstruct an inaccessible
+        // field by buffering raw keystrokes, including in secure inputs.
+        guard isRunning, settings.isEnabled, !IsSecureEventInputEnabled(),
+              !settings.isAppExcluded(bundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
+              let caretInfo = service.getCurrentCaretInfo(), caretInfo.hasValidCaretRect,
+              !SecretSanitizer.isPrivateWindow(caretInfo.windowTitle) else {
+            lastFieldHash = nil
             GhostOverlayPanel.shared.invalidateCaretPosition()
             CompletionEngine.shared.dismiss()
-            return
+            return false
         }
 
-        let preceding: String
-        if caretInfo.hasReadableText {
-            preceding = caretInfo.precedingText
-            typingBuffer.replace(with: preceding)
-        } else if lastFieldHash == caretInfo.elementHash {
-            preceding = bufferSnapshot
-        } else {
-            typingBuffer.reset()
-            preceding = ""
-        }
+        if lastFieldHash != caretInfo.elementHash { CompletionEngine.shared.dismiss() }
         lastFieldHash = caretInfo.elementHash
-        trace("Accessible context: \(preceding.count) characters")
-
-        GhostOverlayPanel.shared.updatePosition(
-            caretScreenRect: caretInfo.screenRect,
-            fontSize: caretInfo.estimatedFontSize
-        )
+        GhostOverlayPanel.shared.updatePosition(caretInfo)
 
         CompletionEngine.shared.onTextContextChanged(
-            precedingText: preceding,
+            precedingText: caretInfo.precedingText,
             followingText: caretInfo.followingText,
             selectedText: caretInfo.selectedText,
             appName: caretInfo.appName,
             bundleId: caretInfo.bundleId,
             domain: caretInfo.domain,
             windowTitle: caretInfo.windowTitle,
-            caretMoved: caretMoved
+            caretMoved: caretMoved,
+            force: force,
+            inputTime: inputTime
         )
+        return true
     }
 
     private func isTypingInFreeTypist() -> Bool {
@@ -394,95 +388,6 @@ public final class KeyboardHook: @unchecked Sendable {
                 let eng = CompletionEngine.shared
                 return eng.currentSuggestion != nil || eng.activeAutocorrect != nil || eng.activeSlashCommand != nil || !eng.activeEmojiCandidates.isEmpty
             }
-        }
-    }
-}
-
-/// Reconstructs recently typed text when Accessibility does not expose the field value.
-final class TypingBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var text: String = ""
-    private let maxLength = 800
-
-    func snapshot() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return text
-    }
-
-    func replace(with value: String) {
-        lock.lock()
-        text = String(value.suffix(maxLength))
-        lock.unlock()
-    }
-
-    func append(_ value: String) {
-        lock.lock()
-        text.append(value)
-        trimLocked()
-        lock.unlock()
-    }
-
-    func replaceTrailing(count: Int, with replacement: String) {
-        lock.lock()
-        if count > 0 {
-            let dropCount = min(count, text.count)
-            text.removeLast(dropCount)
-        }
-        text.append(replacement)
-        trimLocked()
-        lock.unlock()
-    }
-
-    func handleCommandKey(keyCode: Int64) {
-        if keyCode == 0 || keyCode == 9 || keyCode == 7 || keyCode == 6 {
-            reset()
-        }
-    }
-
-    func handle(event: CGEvent) {
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-
-        if keyCode == 51 { // delete
-            lock.lock()
-            if !text.isEmpty { text.removeLast() }
-            lock.unlock()
-            return
-        }
-
-        if keyCode == 36 || keyCode == 76 { // return / keypad enter
-            lock.lock()
-            text.append("\n")
-            trimLocked()
-            lock.unlock()
-            return
-        }
-
-        if (123...126).contains(keyCode) { reset(); return }
-
-        guard let nsEvent = NSEvent(cgEvent: event),
-              let chars = nsEvent.characters else { return }
-
-        let filtered = chars.filter { ch in
-            ch.isLetter || ch.isNumber || ch.isPunctuation || ch.isWhitespace || ch.isSymbol
-        }
-        guard !filtered.isEmpty else { return }
-
-        lock.lock()
-        text.append(contentsOf: filtered)
-        trimLocked()
-        lock.unlock()
-    }
-
-    func reset() {
-        lock.lock()
-        text = ""
-        lock.unlock()
-    }
-
-    private func trimLocked() {
-        if text.count > maxLength {
-            text = String(text.suffix(maxLength))
         }
     }
 }

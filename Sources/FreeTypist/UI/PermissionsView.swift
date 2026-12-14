@@ -7,65 +7,49 @@ public struct PermissionsView: View {
     public init() {}
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: permissions.isReady ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                    .font(.system(size: 24)).foregroundColor(permissions.isReady ? .green : .orange)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.headline)
-                    Text(detail).font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: permissions.isReady ? "checkmark.shield.fill" : "hand.raised.fill")
+                    .font(.title2).foregroundStyle(permissions.isReady ? Color.green : .accentColor)
+                Text(title).font(.headline)
+                Spacer()
+                if permissions.isReady {
+                    Button("System Settings…") { AccessibilityService.openSystemSettingsAccessibility() }
                 }
-                Spacer(minLength: 0)
-            }
-            if permissions.readiness == .needsAccess {
-                HStack(spacing: 10) {
-                    Button("Allow Accessibility…") { permissions.requestAccess() }.buttonStyle(.borderedProminent)
-                    Button("Open System Settings") { AccessibilityService.openSystemSettingsAccessibility() }
-                    Button("Recheck") { permissions.refresh() }
-                }
-                Text("In System Settings → Privacy & Security → Accessibility, enable FreeTypist. On newer macOS versions, this pane may be called Device Control and Data Access.")
-                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            } else if permissions.isReady {
-                Button("Open System Settings") { AccessibilityService.openSystemSettingsAccessibility() }.controlSize(.small)
             }
             if !permissions.isReady {
-                HStack(spacing: 12) {
-                    AppFileDragIcon(appURL: permissions.appURL)
-                        .frame(width: 48, height: 48)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Drag this icon into the app list in System Settings")
-                            .font(.callout.weight(.medium))
-                        Text("Then turn on FreeTypist. If the list does not accept the drop, use + to add this app.")
-                            .font(.caption).foregroundColor(.secondary)
-                        Text(permissions.appURL.path)
-                            .font(.system(.caption, design: .monospaced)).foregroundColor(.secondary)
-                            .textSelection(.enabled)
+                if permissions.readiness == .needsAccess {
+                    Text("Accessibility lets FreeTypist read the text around your cursor and insert suggestions you accept.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Allow Accessibility…") { permissions.requestAccess() }.buttonStyle(.borderedProminent)
+                        Button("System Settings…") { AccessibilityService.openSystemSettingsAccessibility() }
+                        Button("Recheck") { permissions.refresh() }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button("Show in Finder") { permissions.revealApp() }
+                } else {
+                    Button("Quit and Reopen FreeTypist") { permissions.relaunch() }
                 }
-                DisclosureGroup("Already enabled in System Settings?", isExpanded: $showRecovery) {
+                DisclosureGroup("Trouble enabling access?", isExpanded: $showRecovery) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("1. Turn FreeTypist off and on again, then choose Recheck.")
-                        Text("2. If it still fails, remove the old FreeTypist entry with −. Drag the icon above into the list, or add this app with +, then enable it.")
-                        Text("3. Quit and reopen FreeTypist to refresh its access. Your settings and setup progress are saved; the Playground closes.")
-                        Button("Quit & Reopen FreeTypist") { permissions.relaunch() }
-                        if permissions.signingTeam == nil {
-                            Text("This development build needs access again after it changes. Signed releases keep a stable identity between updates.")
-                                .foregroundColor(.secondary)
+                        Text("Remove any old FreeTypist entry in System Settings. Drag this copy into the list and turn it on.")
+                        HStack(spacing: 12) {
+                            AppFileDragIcon(appURL: permissions.appURL).frame(width: 44, height: 44)
+                            Text(permissions.appURL.path).font(.caption.monospaced())
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Button("Show in Finder") { permissions.revealApp() }
                         }
-                    }.font(.callout).padding(.top, 8)
-                }
-                if permissions.readiness == .needsKeyboardHook {
-                    Button("Quit & Reopen FreeTypist") { permissions.relaunch() }
+                        if permissions.signingTeam == nil {
+                            Text("Rebuilding this copy may reset access.").foregroundStyle(.secondary)
+                        }
+                        if permissions.readiness == .needsAccess {
+                            Button("Quit and Reopen FreeTypist") { permissions.relaunch() }
+                        }
+                    }.padding(.top, 10).font(.callout)
                 }
             }
-            if let error = permissions.relaunchError { Text(error).foregroundColor(.red).font(.caption) }
+            if let error = permissions.relaunchError { Text(error).foregroundStyle(.red).font(.callout) }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill((permissions.isReady ? Color.green : Color.orange).opacity(0.06)))
         .onAppear { permissions.startMonitoring() }
         .onChange(of: permissions.hasRequestedAccess) { _, requested in
             if requested && !permissions.isReady { showRecovery = true }
@@ -74,16 +58,9 @@ public struct PermissionsView: View {
 
     private var title: String {
         switch permissions.readiness {
-        case .ready: "Accessibility is working"
-        case .needsAccess: "Allow FreeTypist to work in other apps"
-        case .needsKeyboardHook: "Accessibility is allowed; keyboard access needs a restart"
-        }
-    }
-    private var detail: String {
-        switch permissions.readiness {
-        case .ready: "macOS allows this copy of FreeTypist to read the cursor, and its keyboard hook is active."
-        case .needsAccess: "FreeTypist needs this to place suggestions beside your cursor and insert the text you accept. Password fields are excluded."
-        case .needsKeyboardHook: "FreeTypist can read the cursor, but it cannot intercept Tab yet. Quit and reopen it, then recheck."
+        case .ready: "Accessibility enabled"
+        case .needsAccess: "Allow Accessibility"
+        case .needsKeyboardHook: "Restart to enable keyboard shortcuts"
         }
     }
 }

@@ -31,6 +31,70 @@ final class CompletionQualityTests: XCTestCase {
         XCTAssertFalse(PromptBuilder.buildUserPrompt(context: context).contains("Cotypist"))
     }
 
+    func testContinuationDoesNotAnswerTheWriter() {
+        for draft in ["the suggestions feel off tbh - ", "it seems slow – ", "any ideas?", "i don't think so. "] {
+            for reply in [" yes", "Yes, please review them!", "Sure, try this.", "Of course!", "I can help you."] {
+                XCTAssertEqual(PromptBuilder.cleanCompletionText(reply, precedingText: draft), "")
+            }
+        }
+        XCTAssertEqual(PromptBuilder.cleanCompletionText("yes please", precedingText: "I said "), "yes please")
+        XCTAssertEqual(PromptBuilder.cleanCompletionText("they feel too formal", precedingText: "it's off - "),
+                       "they feel too formal")
+    }
+
+    func testAutomaticConfidenceIsCheckedBeforePublishingTheFirstWord() throws {
+        func stream(_ draft: String, _ pieces: [(String, Double)], automatic: Bool = true) throws -> CompletionStream {
+            let context = PromptContext(precedingText: draft, isAutomatic: automatic)
+            let prompt = PromptBuilder.completionPrompt(context: context)
+            var stream = CompletionStream(context: context, prompt: prompt)
+            for (token, probability) in pieces {
+                let choice: [String: Any] = [
+                    "delta": ["content": token],
+                    "logprobs": ["content": [["token": token, "logprob": log(probability)]]]
+                ]
+                let data = try JSONSerialization.data(withJSONObject: ["choices": [choice]])
+                try stream.consume("data: " + String(decoding: data, as: UTF8.self))
+                if stream.declined {
+                    XCTAssertTrue(stream.finished)
+                    XCTAssertEqual(stream.completion(context: context, prompt: prompt), "")
+                    break
+                }
+            }
+            return stream
+        }
+        XCTAssertTrue(try stream("it's slow - ", [(" ", 1), ("it", 0.12)]).declined)
+        XCTAssertTrue(try stream("I think we should ", [(" go", 0.04)]).declined)
+        XCTAssertFalse(try stream("I think we should ", [(" go", 0.04)], automatic: false).declined)
+        XCTAssertFalse(try stream("it's slow - ", [(" it", 0.53), (" really", 0.02)]).declined)
+        XCTAssertFalse(try stream("we need to improve the perform", [(" perform", 0.001), ("ance", 0.01)]).declined)
+        XCTAssertTrue(try stream("I think we should", [(" should", 1), (" go", 0.04)]).declined)
+        XCTAssertFalse(try stream("we need the docum", [(" document", 0.01)]).declined)
+    }
+
+    func testStyleDefaultsFollowTheDraftAndPreserveCustomInstructions() throws {
+        let name = "com.freetypist.quality.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("Write in a friendly, professional and empathetic voice. Keep your sentences short, concise and readable.",
+                     forKey: "ft_personaDescription")
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(settings.personaDescription, AppSettings.defaultStyle)
+        settings.selectedTone = .natural
+        settings.customToneInstructions = "Use a formal greeting."
+        XCTAssertEqual(settings.effectiveCustomInstructions(for: nil), "")
+        settings.personaDescription = "Use British spellings."
+        XCTAssertEqual(AppSettings(defaults: defaults).effectiveCustomInstructions(for: nil), "Use British spellings.")
+    }
+
+    @MainActor
+    func testDoesNotInsertTheRestOfAnExistingLineTwice() {
+        XCTAssertEqual(CompletionEngine.beforeExistingText(" the report tomorrow morning", following: " tomorrow morning"), " the report")
+        XCTAssertEqual(CompletionEngine.beforeExistingText(" today tomorrow ", following: " tomorrow morning"), " today")
+        XCTAssertEqual(CompletionEngine.beforeExistingText(" tomorrow", following: " tomorrow"), "")
+        XCTAssertEqual(CompletionEngine.beforeExistingText(" today.", following: "."), " today")
+        XCTAssertEqual(CompletionEngine.beforeExistingText(" a report", following: "\na report"), " a report")
+    }
+
     @MainActor
     func testInlineCorrectionsForReportedRepeatedKeystrokesAndPunctuation() {
         for (wrong, right) in [("outsiide", "outside"), ("playgroundnd", "playground"),
@@ -266,15 +330,17 @@ final class CompletionQualityTests: XCTestCase {
         // Seed the kind of unrelated history shown in the report, without reading user data.
         let learning = LearningEngine(storageURL: AppStorage.directory.appendingPathComponent(UUID().uuidString))
         learning.trainOnCustomCorpus("We should maybe see if Cotypist is enabled and disable the other app.")
-        for seed in ["Thank you for ", "I think we should ", "The replacement now works "] {
+        for seed in ["Thank you for ", "I think we should ", "The replacement now works ", "thanks for getting back to "] {
             let engine = CompletionEngine(settings: settings, learning: learning,
                                           provider: EmbeddedLocalProvider(allowFallback: false))
             var text = seed
             var acceptedCount = 0
             for step in 0..<6 {
                 let start = Date()
+                // The ambiguous draft may correctly suppress an automatic guess.
+                // Ask explicitly for its first continuation, then type normally.
                 engine.onTextContextChanged(precedingText: text, appName: "FreeTypist Playground",
-                                            bundleId: "com.freetypist.playground", force: false)
+                    bundleId: "com.freetypist.playground", force: step == 0 && seed == "I think we should ")
                 for _ in 0..<200 {
                     if engine.currentSuggestion != nil { break }
                     if Date().timeIntervalSince(start) > 0.3 && !engine.isGenerating { break }
@@ -303,6 +369,17 @@ final class CompletionQualityTests: XCTestCase {
             XCTAssertGreaterThan(acceptedCount, 0, "No completion for \(seed)")
             engine.dismiss()
         }
+        let pause = PromptContext(precedingText: "i find its not the best suggestions tbh - ", isAutomatic: true)
+        let progress = StreamObservations()
+        let (result, _) = try await EmbeddedLocalProvider(allowFallback: false)
+            .complete(context: pause, settings: settings) { text, ms in await progress.record(text, ms) }
+        let observed = await progress.values
+        for value in observed.map(\.0) + [result] {
+            XCTAssertFalse(value.lowercased().contains("please review"))
+            XCTAssertFalse(value.lowercased().contains("matter of time"))
+            XCTAssertFalse(value.lowercased().hasPrefix("yes"))
+        }
+        print("REAL PAUSE: \(result.isEmpty ? "withheld" : result)")
         for seed in ["The navbar needs to ", "The CSS navbar needs to ", "The async function returns ", "The React component should ",
                      "I ", "The code works. "] {
             let progress = StreamObservations()

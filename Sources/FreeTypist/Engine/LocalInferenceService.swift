@@ -15,9 +15,9 @@ public final class LocalInferenceService: ObservableObject {
     private(set) var authorizationToken = UUID().uuidString
 
     private var serverProcess: Process?
+    private var retiringProcess: Process?
     private var startupTask: Task<Void, Never>?
     private var generation = UUID()
-    private var engineLog: FileHandle?
     private var healthCheckTask: Task<Void, Never>?
     private var idleWatchTimer: Timer?
 
@@ -84,6 +84,13 @@ public final class LocalInferenceService: ObservableObject {
         let id = generation
         startupTask = Task { [weak self] in
             guard let self else { return }
+            // A model change can overlap the previous server releasing its port.
+            for _ in 0..<60 {
+                guard retiringProcess?.isRunning == true else { break }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+            guard !Task.isCancelled, self.generation == id else { return }
+            if retiringProcess?.isRunning != true { retiringProcess = nil }
             let occupied = await self.checkExistingHealthyServer()
             guard !Task.isCancelled, self.generation == id else { return }
             guard !occupied else {
@@ -100,7 +107,7 @@ public final class LocalInferenceService: ObservableObject {
         guard let url = URL(string: "http://127.0.0.1:\(serverPort)/health") else { return false }
         var req = URLRequest(url: url)
         req.timeoutInterval = 0.6
-        if let (_, response) = try? await URLSession.shared.data(for: req),
+        if let (_, response) = try? await PrivateInferenceSession.shared.data(for: req),
            let http = response as? HTTPURLResponse, http.statusCode == 200 {
             return true
         }
@@ -117,10 +124,11 @@ public final class LocalInferenceService: ObservableObject {
         }
 
         self.isStarting = true
-        self.serverStatus = "Loading model into Metal GPU..."
+        self.serverStatus = "Loading model…"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binaryPath)
-        process.environment = ProcessInfo.processInfo.environment.merging(["LLAMA_API_KEY": authorizationToken]) { _, new in new }
+        process.environment = ["LLAMA_API_KEY": authorizationToken, "HOME": NSHomeDirectory(),
+                               "TMPDIR": NSTemporaryDirectory()]
 
         let settings = AppSettings.shared
         // Optimized for ultra-low RAM & CPU footprint + disables Gemma 4 / Qwen 3 thinking trace overhead
@@ -147,21 +155,18 @@ public final class LocalInferenceService: ObservableObject {
 
         process.arguments = args
         process.standardOutput = FileHandle.nullDevice
-        let logURL = AppStorage.directory.appendingPathComponent("engine.log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        engineLog = try? FileHandle(forWritingTo: logURL)
-        process.standardError = engineLog ?? FileHandle.nullDevice
+        // llama.cpp can include request content in diagnostics. Never persist it.
+        process.standardError = FileHandle.nullDevice
 
         process.terminationHandler = { [weak self] terminated in
             Task { @MainActor [weak self] in
                 guard let self = self, self.serverProcess === terminated else { return }
                 self.healthCheckTask?.cancel()
                 self.serverProcess = nil
-                try? self.engineLog?.close()
-                self.engineLog = nil
                 self.isServerRunning = false
                 self.isStarting = false
-                self.serverStatus = "Engine exited (code \(terminated.terminationStatus)). See \(logURL.path)."
+                self.currentLoadedModelPath = nil
+                self.serverStatus = "Model stopped. Try loading it again."
             }
         }
 
@@ -190,7 +195,7 @@ public final class LocalInferenceService: ObservableObject {
                 if let proc = self.serverProcess, !proc.isRunning {
                     self.isServerRunning = false
                     self.isStarting = false
-                    self.serverStatus = "Engine exited (Using Smart Local Predictor)"
+                    self.serverStatus = "Model stopped"
                     return
                 }
 
@@ -199,7 +204,7 @@ public final class LocalInferenceService: ObservableObject {
                 var req = URLRequest(url: healthURL)
                 req.timeoutInterval = 1.0
 
-                if let (_, response) = try? await URLSession.shared.data(for: req),
+                if let (_, response) = try? await PrivateInferenceSession.shared.data(for: req),
                    let http = response as? HTTPURLResponse, http.statusCode == 200,
                    !Task.isCancelled, self.generation == id,
                    self.serverProcess?.isRunning == true {
@@ -209,13 +214,13 @@ public final class LocalInferenceService: ObservableObject {
                           self.serverProcess?.isRunning == true else { return }
                     self.isServerRunning = true
                     self.isStarting = false
-                    self.serverStatus = "Active (Metal GPU • Low-Memory KV)"
+                    self.serverStatus = "Running"
                     return
                 }
             }
 
             guard !Task.isCancelled, self.generation == id else { return }
-            self.stopServer(reason: "Model startup timed out. See engine.log for details.")
+            self.stopServer(reason: "Model startup timed out. Try a smaller model.")
         }
     }
 
@@ -235,14 +240,17 @@ public final class LocalInferenceService: ObservableObject {
         request.timeoutInterval = 5
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(authorizationToken)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             // One token only evaluates the prompt. Several tokens also warm
             // the incremental decoder used by the first visible suggestion.
             "messages": prompt.messages, "max_tokens": 4, "temperature": 0,
             "cache_prompt": true, "id_slot": 0, "stream": false,
             "reasoning_format": "none", "chat_template_kwargs": ["enable_thinking": false]
-        ])
-        _ = try? await URLSession.shared.data(for: request)
+        ]
+        // Warm constrained generation too, the first ordinary request uses it.
+        if let grammar = prompt.grammar { body["grammar"] = grammar }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await PrivateInferenceSession.shared.data(for: request)
     }
 
     private func setupIdleWatcher() {
@@ -254,7 +262,7 @@ public final class LocalInferenceService: ObservableObject {
                 guard sleepMins > 0 else { return }
                 let idleSeconds = Date().timeIntervalSince(self.lastInferenceDate)
                 if idleSeconds > Double(sleepMins * 60) && SystemResourceMonitor.shared.isOnBatteryPower {
-                    self.stopServer(reason: "Sleeping (Idle Memory Saver)")
+                    self.stopServer(reason: "Sleeping")
                 }
             }
         }
@@ -271,9 +279,10 @@ public final class LocalInferenceService: ObservableObject {
 
         let oldProcess = serverProcess
         serverProcess = nil
-        if let oldProcess, oldProcess.isRunning { oldProcess.terminate() }
-        try? engineLog?.close()
-        engineLog = nil
+        if let oldProcess, oldProcess.isRunning {
+            retiringProcess = oldProcess
+            oldProcess.terminate()
+        }
         isServerRunning = false
         isStarting = false
         currentLoadedModelPath = nil

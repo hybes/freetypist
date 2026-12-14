@@ -16,15 +16,23 @@ public final class GhostAwareNSTextView: NSTextView {
     public var onEscapeDismiss: (() -> Bool)?
     public var paragraphSpellingShortcutEnabled = true
     public var spellingSettings: AppSettings = .shared
+    public var onRequest: (() -> Void)?
     public var onSentenceCorrected: ((Int) -> Void)?
 
     public override func keyDown(with event: NSEvent) {
+        guard !hasMarkedText() else { super.keyDown(with: event); return }
         ReplacementFeedback.shared.clear()
         let keyCode = event.keyCode
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let active = !ghostSuggestion.isEmpty || hasInterceptableAction
+        if WritingShortcut.requestsCompletion(keyCode: keyCode, modifiers: flags),
+           !event.isARepeat, spellingSettings.isEnabled, spellingSettings.requestCompletionShortcutEnabled,
+           let onRequest {
+            onRequest()
+            return
+        }
         if WritingShortcut.checksParagraph(keyCode: keyCode, modifiers: flags),
-           !event.isARepeat, paragraphSpellingShortcutEnabled, !hasMarkedText(),
+           !event.isARepeat, paragraphSpellingShortcutEnabled,
            performSentenceSpellingCheck() {
             return
         }
@@ -112,9 +120,11 @@ public final class GhostAwareNSTextView: NSTextView {
         let fontToUse = self.font ?? NSFont.systemFont(ofSize: 15)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: fontToUse,
-            .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(CGFloat(ghostOpacity))
+            .foregroundColor: NSColor(spellingSettings.ghostTextColorPreset.swiftUIColor).withAlphaComponent(CGFloat(ghostOpacity))
         ]
 
+        // Leave existing mid-line text legible. The action bar presents that continuation.
+        if cursorIndex < nsStr.length, nsStr.character(at: cursorIndex) != 10 { return }
         let drawPoint = NSPoint(x: glyphRect.origin.x, y: glyphRect.origin.y)
         let singleLineGhost = ghostSuggestion.components(separatedBy: .newlines).first ?? ghostSuggestion
         (singleLineGhost as NSString).draw(at: drawPoint, withAttributes: attrs)
@@ -132,6 +142,7 @@ public struct PlaygroundEditorRepresentable: NSViewRepresentable {
     public var onEscapeDismiss: () -> Bool
     public var paragraphSpellingShortcutEnabled: Bool = true
     public var spellingSettings: AppSettings = .shared
+    public var onRequest: (() -> Void)?
     public var onSentenceCorrected: ((Int) -> Void)?
 
     public func makeCoordinator() -> Coordinator {
@@ -151,10 +162,11 @@ public struct PlaygroundEditorRepresentable: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextCompletionEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.font = NSFont.systemFont(ofSize: 15)
+        textView.font = NSFont.systemFont(ofSize: 18)
+        textView.setAccessibilityLabel("Playground text")
         textView.textColor = NSColor.labelColor
         textView.backgroundColor = NSColor.textBackgroundColor
-        textView.textContainerInset = NSSize(width: 10, height: 12)
+        textView.textContainerInset = NSSize(width: 20, height: 22)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -172,6 +184,7 @@ public struct PlaygroundEditorRepresentable: NSViewRepresentable {
         textView.onEscapeDismiss = onEscapeDismiss
         textView.paragraphSpellingShortcutEnabled = paragraphSpellingShortcutEnabled
         textView.spellingSettings = spellingSettings
+        textView.onRequest = onRequest
         textView.onSentenceCorrected = onSentenceCorrected
 
         scrollView.documentView = textView
@@ -196,6 +209,7 @@ public struct PlaygroundEditorRepresentable: NSViewRepresentable {
         textView.onEscapeDismiss = onEscapeDismiss
         textView.paragraphSpellingShortcutEnabled = paragraphSpellingShortcutEnabled
         textView.spellingSettings = spellingSettings
+        textView.onRequest = onRequest
         textView.onSentenceCorrected = onSentenceCorrected
         textView.needsDisplay = true
     }
@@ -226,363 +240,182 @@ public struct PlaygroundEditorRepresentable: NSViewRepresentable {
     }
 }
 
+final class PlaygroundDraft: ObservableObject {
+    @Published var text = "Thank you for "
+    @Published var selection = NSRange(location: 14, length: 0)
+}
+
 public struct PlaygroundView: View {
     @ObservedObject private var replacementFeedback = ReplacementFeedback.shared
-    @ObservedObject var settings = AppSettings.shared
-    @ObservedObject var modelManager = LocalModelManager.shared
-    @ObservedObject var inferenceService = LocalInferenceService.shared
-    @ObservedObject var learningEngine = LearningEngine.shared
-    @ObservedObject var resourceMonitor = SystemResourceMonitor.shared
-    @ObservedObject var deepContext = DeepContextCollector.shared
-
-    @State private var inputText: String = "Thank you for "
-    @State private var selection = NSRange(location: 14, length: 0)
+    @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var models = LocalModelManager.shared
+    @ObservedObject private var service = LocalInferenceService.shared
+    @ObservedObject private var ollama = OllamaStatus.shared
+    @ObservedObject private var draft: PlaygroundDraft
     @StateObject private var engine = CompletionEngine()
     private let isSetup: Bool
     private let onAccepted: (() -> Void)?
 
+    private var inputText: String {
+        get { draft.text }
+        nonmutating set { draft.text = newValue }
+    }
+    private var selection: NSRange {
+        get { draft.selection }
+        nonmutating set { draft.selection = newValue }
+    }
     private var editorContext: TextEditingContext { TextEditingContext(text: inputText, selection: selection) }
-    private var selectedText: String { editorContext.selectedText }
-    private var playgroundSuggestion: String {
+    private var suggestion: String {
         guard engine.currentSuggestion?.replacementLength == 0 else { return "" }
         return engine.currentSuggestion?.remainingText ?? ""
     }
-    private var activeTypoFix: AutocorrectSuggestion? { engine.activeAutocorrect }
-    private var activeEmojis: [EmojiCandidate] { engine.activeEmojiCandidates }
-    private var activeSlashMatch: (trigger: String, expansion: String, replacementLength: Int)? { engine.activeSlashCommand }
-    private var wordAlternatives: [WordAlternativeItem] { engine.activeWordAlternatives }
-    private var synonyms: [WordAlternativeItem] { engine.activeSynonyms }
-    private var lastLatency: Int { engine.lastLatencyMs }
-    private var lastSourceLabel: String {
-        if let error = engine.lastError { return error }
-        if engine.isGenerating { return "Generating…" }
-        return engine.currentSuggestion?.providerName ?? "Ready"
-    }
+    private var ready: Bool { engine.currentSuggestion != nil }
 
-    private let samplePrompts: [(label: String, text: String)] = [
-        ("Email Reply", "Thank you for "),
-        ("Spelling & Typo Fix", "I definately want to focuso on a better expeexperience "),
-        ("Project Update", "I think we should "),
-        ("Quick Follow-up", "Just wanted to follow "),
-        ("Learned Phrase", "In order to keep CPU and memory usage minimal, ")
-    ]
-
-    public init(isSetup: Bool = false, onAccepted: (() -> Void)? = nil) {
+    init(draft: PlaygroundDraft, isSetup: Bool = false, onAccepted: (() -> Void)? = nil) {
+        self.draft = draft
         self.isSetup = isSetup
         self.onAccepted = onAccepted
     }
 
-    private var hasAnyActiveAction: Bool {
-        engine.currentSuggestion != nil
+    private var source: String {
+        if !settings.isEnabled || settings.isAppExcluded(bundleIdentifier: "com.freetypist.playground") { return "Paused" }
+        if engine.currentSuggestion?.providerName == AIProviderType.mock.rawValue {
+            return ollama.fallbackReason == nil ? "Built-in predictor" : "Built-in predictor · Ollama unavailable"
+        }
+        switch settings.activeProvider {
+        case .localEmbedded:
+            if service.isStarting { return "Loading \(models.selectedModel.name)…" }
+            return service.isServerRunning ? models.selectedModel.name : "Built-in predictor"
+        case .mock: return "Built-in predictor"
+        case .ollama, .tailscale:
+            if ollama.fallbackReason != nil { return "Built-in predictor · Ollama unavailable" }
+            let host = settings.activeProvider == .tailscale ? settings.tailscalePeerName : "This Mac"
+            return "\(settings.modelName) · \(host)"
+        }
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Clean Header
-            if !isSetup { HStack(spacing: 12) {
-                if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-                   let nsImg = NSImage(contentsOf: iconURL) {
-                    Image(nsImage: nsImg)
-                        .resizable()
-                        .frame(width: 36, height: 36)
-                        .cornerRadius(8)
-                } else if let fallbackImg = NSImage(contentsOfFile: "Resources/AppIcon_1024.png") {
-                    Image(nsImage: fallbackImg)
-                        .resizable()
-                        .frame(width: 36, height: 36)
-                        .cornerRadius(8)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("FreeTypist Playground")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("Tab accepts a suggestion. Option+Tab accepts the next word. Control–Option–S checks the whole paragraph.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
-                Spacer()
-
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(inferenceService.isServerRunning ? Color.green : Color.accentColor)
-                        .frame(width: 7, height: 7)
-                    Text(inferenceService.isServerRunning ? "\(modelManager.selectedModel.name)" : "On-Device Predictor")
-                        .font(.caption)
-                        .fontWeight(.medium)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.primary.opacity(0.06)))
-            }
-
-            }
-            // Sample Prompts Bar
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
-                Text("Try:")
-                    .font(.caption)
-                    .fontWeight(.medium)
-                    .foregroundColor(.secondary)
-                    .fixedSize()
-
-                ForEach(samplePrompts, id: \.label) { item in
-                    Button(action: {
-                        inputText = item.text
-                        selection = NSRange(location: (item.text as NSString).length, length: 0)
-                        generateSuggestion(for: item.text, force: true)
-                    }) {
-                        Text(item.label)
-                            .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Image(systemName: settings.activeProvider == .tailscale ? "network" : "desktopcomputer")
+                    .foregroundStyle(.secondary)
+                Text(source).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                if engine.isGenerating && !ready { ProgressView().controlSize(.small) }
+                if ready && engine.lastLatencyMs > 0 {
+                    Text("\(engine.lastLatencyMs) ms").monospacedDigit().foregroundStyle(.secondary)
                 }
-
                 Spacer()
-
-                Button("Clear") {
-                    inputText = ""
-                    selection = NSRange(location: 0, length: 0)
-                    dismissSuggestion()
-                }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundColor(.secondary)
+                Menu("Examples") {
+                    Button("Reply") { load("Thank you for ") }
+                    Button("Follow-up") { load("Just wanted to follow ") }
+                    Button("Spelling") { load("I definately ") }
+                    Button("Emoji") { load("All set :rocket") }
+                    Button("Date") { load("Today is /date") }
+                }.fixedSize()
+                Button("Clear", systemImage: "trash") { load("") }
+                    .labelStyle(.iconOnly).help("Clear").disabled(inputText.isEmpty)
             }
-
-            // Main Ghost-Aware Text Editor
-            PlaygroundEditorRepresentable(
-                text: $inputText,
-                selection: $selection,
-                ghostSuggestion: playgroundSuggestion,
-                hasInterceptableAction: hasAnyActiveAction,
-                ghostOpacity: settings.ghostTextOpacity,
-                onTabAcceptFull: {
-                    acceptFull()
-                },
-                onAcceptNextWord: {
-                    acceptWord()
-                },
-                onEscapeDismiss: {
-                    rejectSuggestion(honourEscapeBehaviour: true)
-                },
-                paragraphSpellingShortcutEnabled: settings.isEnabled && settings.paragraphSpellingShortcutEnabled,
-                spellingSettings: settings,
-                onSentenceCorrected: { _ in
-                    engine.dismiss()
+            VStack(alignment: .leading, spacing: 0) {
+                PlaygroundEditorRepresentable(
+                    text: $draft.text, selection: $draft.selection, ghostSuggestion: suggestion,
+                    hasInterceptableAction: ready, ghostOpacity: settings.ghostTextOpacity,
+                    onTabAcceptFull: acceptFull, onAcceptNextWord: acceptWord,
+                    onEscapeDismiss: { rejectSuggestion(honourEscapeBehaviour: true) },
+                    paragraphSpellingShortcutEnabled: settings.isEnabled && settings.paragraphSpellingShortcutEnabled,
+                    spellingSettings: settings, onRequest: { generateSuggestion(for: inputText, force: true) },
+                    onSentenceCorrected: { _ in engine.dismiss() }
+                )
+                .frame(minHeight: 140, maxHeight: .infinity)
+                .onChange(of: editorContext) { old, new in
+                    generateSuggestion(for: new.text, caretMoved: old.text == new.text)
                 }
-            )
-            .frame(minHeight: 195, maxHeight: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.primary.opacity(0.14), lineWidth: 1)
-            )
-            .onChange(of: inputText) { _, newText in
-                generateSuggestion(for: newText)
+                HStack(spacing: 8) { contextualActions; Spacer(minLength: 0) }
+                    .font(.callout).controlSize(.small).lineLimit(1)
+                    .frame(minHeight: 26).padding(.horizontal, 18).padding(.bottom, 12)
+                Divider()
+                HStack(spacing: 12) {
+                    Button("Dismiss  Esc") { rejectSuggestion() }.disabled(!ready && engine.activeSynonyms.isEmpty)
+                    Spacer()
+                    if !ready {
+                        Button("Suggest") { generateSuggestion(for: inputText, force: true) }
+                            .disabled(!settings.isEnabled || inputText.isEmpty || engine.isGenerating)
+                    } else if !suggestion.isEmpty {
+                        Button("Next Word  ⌥⇥") { acceptWord() }
+                    }
+                    Button("Accept  ⇥") { acceptFull() }.buttonStyle(.borderedProminent).disabled(!ready)
+                }.padding(14).background(Color(nsColor: .controlBackgroundColor))
             }
-            .onChange(of: selection) { _, _ in
-                generateSuggestion(for: inputText)
-            }
-
-            if let message = replacementFeedback.message {
-                Text(message).font(.caption).foregroundColor(.secondary)
-            }
-
-            // Clean Action & Correction Bar
-            HStack(spacing: 10) {
-                if let paragraph = engine.paragraphSpellingSuggestion {
-                    Text("Fix \(paragraph.count) spelling \(paragraph.count == 1 ? "mistake" : "mistakes") · Tab")
-                        .font(.caption)
-                } else if let typo = activeTypoFix {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(.green)
-                        Text("Fix typo:")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Text(typo.misspelledWord)
-                            .font(.caption)
-                            .strikethrough(true, color: .red)
-                            .foregroundColor(.red.opacity(0.9))
-                        Image(systemName: "arrow.right")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        Text(typo.correctedWord.trimmingCharacters(in: .whitespaces))
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.green)
-                        Text("(Press Tab)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.green.opacity(0.1)))
-                } else if let slash = activeSlashMatch {
-                    HStack(spacing: 6) {
-                        Image(systemName: "text.insert")
-                            .foregroundColor(.accentColor)
-                        Text("Snippet \(slash.trigger):")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Text(slash.expansion.replacingOccurrences(of: "\n", with: " "))
-                            .font(.caption)
-                            .fontWeight(.medium)
-                            .lineLimit(1)
-                    }
-                } else if !activeEmojis.isEmpty {
-                    HStack(spacing: 6) {
-                        Text("Shortcode:")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        ForEach(activeEmojis.prefix(3)) { em in
-                            Button(action: { applyEmoji(em) }) {
-                                Text("\(em.emoji) \(em.shortcode)")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                } else if let suggestion = engine.currentSuggestion, suggestion.replacementLength > 0 {
-                    Text("Expand to: " + suggestion.remainingText)
-                        .font(.caption)
-                        .lineLimit(1)
-                } else if !synonyms.isEmpty {
-                    HStack(spacing: 6) {
-                        Text("Replace \"\(selectedText)\":")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        ForEach(synonyms.prefix(4)) { syn in
-                            Button(action: { replaceSelectedWithSynonym(syn.text) }) {
-                                Text(syn.text)
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                } else if !wordAlternatives.isEmpty && settings.enableWordAlternatives {
-                    HStack(spacing: 6) {
-                        Text("Alternatives:")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .fixedSize()
-                        ForEach(wordAlternatives.prefix(2)) { alt in
-                            Button(action: { acceptAlternativeString(alt.text) }) {
-                                Text(alt.text.trimmingCharacters(in: .whitespaces))
-                                    .font(.caption)
-                                    .lineLimit(1)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                } else {
-                    Text("Predictions appear inline at your cursor as you type.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
-                Spacer()
-
-                Button(action: { acceptFull() }) {
-                    Text("Accept (Tab)")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!hasAnyActiveAction)
-
-                Button(action: { acceptWord() }) {
-                    Text("Next Word (⌥Tab)")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!hasAnyActiveAction)
-
-                Button(action: { rejectSuggestion() }) {
-                    Text("Dismiss (Esc)")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!hasAnyActiveAction)
-            }
-            .frame(minHeight: 28)
-
-            // Clean Bottom Settings Strip (Never wraps labels)
-            HStack(spacing: 16) {
-                HStack(spacing: 6) {
-                    Text("Status:")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize()
-                    Text(lastSourceLabel)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .fixedSize()
-                    if lastLatency > 0 {
-                        Text("(\(lastLatency) ms)")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.secondary)
-                            .fixedSize()
-                    }
-                }
-
-                Spacer()
-
-                HStack(spacing: 6) {
-                    Text("Length:")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize()
-                    Picker("", selection: $settings.completionLength) {
-                        ForEach(CompletionLengthPreset.allCases) { len in
-                            Text(len.rawValue).tag(len)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 170)
-                    .controlSize(.small)
-                    .onChange(of: settings.completionLength) { _, _ in
-                        generateSuggestion(for: inputText, force: true)
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    Text("Tone:")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize()
-                    Picker("", selection: $settings.selectedTone) {
-                        ForEach(TonePreset.allCases) { tone in
-                            Text(tone.rawValue).tag(tone)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 170)
-                    .controlSize(.small)
-                    .onChange(of: settings.selectedTone) { _, _ in
-                        generateSuggestion(for: inputText, force: true)
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary))
+            if !isSetup {
+                HStack(spacing: 18) {
+                    CompletionLengthPicker().fixedSize()
+                    Spacer()
+                    if settings.activeProvider != .tailscale {
+                        Picker("Tone", selection: $settings.selectedTone) {
+                            ForEach(TonePreset.allCases) { tone in Text(tone.rawValue).tag(tone) }
+                        }.fixedSize()
                     }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.04))
-            )
         }
-        .padding(14)
-        .onAppear {
-            generateSuggestion(for: inputText)
+        .padding(isSetup ? 0 : 24)
+        .onAppear { refreshLocalSuggestion() }
+        .onChange(of: settings.isEnabled) { _, enabled in if enabled { refreshLocalSuggestion() } }
+        .onChange(of: service.isServerRunning) { _, ready in
+            if ready && settings.activeProvider == .localEmbedded {
+                engine.dismiss()
+                refreshLocalSuggestion()
+            }
         }
+        .onChange(of: settings.selectedTone) { _, _ in refreshLocalSuggestion() }
+        .onChange(of: settings.completionLength) { _, _ in refreshLocalSuggestion() }
         .onDisappear { engine.dismiss() }
     }
 
-    private func generateSuggestion(for text: String, force: Bool = false) {
+    @ViewBuilder private var contextualActions: some View {
+        if let message = replacementFeedback.message ?? engine.lastError {
+            Text(message).foregroundStyle(.secondary)
+        } else if let paragraph = engine.paragraphSpellingSuggestion {
+            Text("Fix \(paragraph.count) spelling \(paragraph.count == 1 ? "mistake" : "mistakes")")
+        } else if let typo = engine.activeAutocorrect {
+            Text(typo.misspelledWord).strikethrough().foregroundStyle(.secondary)
+            Image(systemName: "arrow.right").foregroundStyle(.secondary)
+            Text(typo.correctedWord).fontWeight(.medium)
+        } else if !engine.activeEmojiCandidates.isEmpty {
+            ForEach(engine.activeEmojiCandidates.prefix(4)) { emoji in
+                Button(emoji.emoji) { applyEmoji(emoji) }.help(emoji.shortcode)
+            }
+        } else if let item = engine.currentSuggestion, item.replacementLength > 0 {
+            Text(item.remainingText).fontWeight(.medium)
+        } else if !engine.activeSynonyms.isEmpty {
+            ForEach(engine.activeSynonyms.prefix(4)) { item in
+                Button(item.text) { replaceSelectedWithSynonym(item.text) }
+            }
+        } else if !editorContext.followingText.isEmpty && !suggestion.isEmpty {
+            Text(suggestion).fontWeight(.medium)
+        } else if !engine.activeWordAlternatives.isEmpty {
+            Text("Alternatives").foregroundStyle(.secondary)
+            ForEach(engine.activeWordAlternatives.prefix(2)) { item in
+                Button(item.text.trimmingCharacters(in: .whitespaces)) { acceptAlternativeString(item.text) }
+            }
+        }
+    }
+
+    private func load(_ text: String) {
+        inputText = text
+        selection = NSRange(location: text.utf16.count, length: 0)
+        if text.isEmpty { dismissSuggestion() }
+        else { generateSuggestion(for: text, force: true) }
+    }
+
+    private func refreshLocalSuggestion() {
+        guard settings.activeProvider != .tailscale else { return }
+        generateSuggestion(for: inputText)
+    }
+
+    private func generateSuggestion(for text: String, force: Bool = false, caretMoved: Bool = false) {
         let context = TextEditingContext(text: text, selection: selection)
         engine.onTextContextChanged(
             precedingText: context.precedingText,
@@ -590,6 +423,7 @@ public struct PlaygroundView: View {
             selectedText: context.selectedText,
             appName: "FreeTypist Playground",
             bundleId: "com.freetypist.playground",
+            caretMoved: caretMoved,
             force: force
         )
     }
@@ -661,6 +495,7 @@ public struct PlaygroundView: View {
             engine.dismiss()
             return false
         }
-        return honourEscapeBehaviour ? engine.handleEscape() : engine.rejectCurrentSuggestion()
+        if honourEscapeBehaviour && settings.escapeBehavior == .passToApp { return false }
+        return engine.rejectCurrentSuggestion()
     }
 }

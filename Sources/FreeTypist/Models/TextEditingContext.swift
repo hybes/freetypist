@@ -1,7 +1,7 @@
 import Foundation
 
 /// AppKit selections use UTF-16 offsets; replacement lengths count visible characters.
-struct TextEditingContext {
+struct TextEditingContext: Equatable {
     let text: String
     let selection: NSRange
 
@@ -18,9 +18,11 @@ struct TextEditingContext {
         guard range.location >= 0, range.length >= 0,
               range.location <= length, range.length <= length - range.location else { return false }
         let start = String.Index(utf16Offset: range.location, in: text)
+        // Validate whole characters without walking every index in a long draft.
+        guard String.Index(start, within: text) != nil else { return false }
+        if range.length == 0 { return true }
         let end = String.Index(utf16Offset: NSMaxRange(range), in: text)
-        return (start == text.endIndex || text.indices.contains(start))
-            && (end == text.endIndex || text.indices.contains(end))
+        return String.Index(end, within: text) != nil
     }
 
     var precedingText: String { (text as NSString).substring(to: selection.location) }

@@ -6,6 +6,7 @@ struct SetupView: View {
     @ObservedObject private var models = LocalModelManager.shared
     @ObservedObject private var engine = LocalInferenceService.shared
     @ObservedObject private var permissions = PermissionManager.shared
+    @StateObject private var draft = PlaygroundDraft()
     @State private var isTestingModel = false
     @State private var modelTestMessage: String?
     @State private var modelTestError: String?
@@ -16,27 +17,23 @@ struct SetupView: View {
         engine.isServerRunning && models.activeModelPath() != nil && engine.currentLoadedModelPath == models.activeModelPath()
     }
     private var modelChecked: Bool { engineReady && setup.verifiedModelID == models.selectedModel.id }
+    private var canProceedWithModel: Bool {
+        settings.activeProvider != .localEmbedded || modelChecked
+    }
+    private var hasAccess: Bool { permissions.isReady || settings.playgroundOnly }
     private var canContinue: Bool {
         switch setup.step {
         case .welcome: true
-        case .model: modelChecked || setup.useBasicCompletions
-        case .accessibility: permissions.isReady || setup.playgroundOnly
-        case .tryTyping: setup.didAcceptCompletion && (engineReady || setup.useBasicCompletions) && (permissions.isReady || setup.playgroundOnly)
+        case .model: canProceedWithModel
+        case .accessibility: hasAccess
+        case .tryTyping: setup.didAcceptCompletion && canProceedWithModel && hasAccess
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 26) {
-                ForEach(SetupStep.allCases, id: \.rawValue) { step in
-                    Text("\(step.rawValue + 1). \(step.title)")
-                        .font(.system(size: 13, weight: step == setup.step ? .semibold : .regular))
-                        .foregroundStyle(step == setup.step ? Color.accentColor : Color.secondary)
-                }
-                Spacer()
-            }.padding(24)
-            Divider()
-            CotypistStatusView(compact: true).padding(.horizontal, 24)
+        VStack(spacing: 0) {
+            stepIndicator.padding(.horizontal, 36).padding(.vertical, 20)
+            CotypistStatusView(compact: true).padding(.horizontal, 32)
             Group {
                 switch setup.step {
                 case .welcome: welcome
@@ -45,147 +42,152 @@ struct SetupView: View {
                 case .tryTyping: typingCheck
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(24)
+            .padding(.horizontal, 34).padding(.vertical, 18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack {
-                if setup.step != .welcome {
-                    Button("Back") { setup.step = SetupStep(rawValue: setup.step.rawValue - 1)! }
+                if let previous = SetupStep(rawValue: setup.step.rawValue - 1) {
+                    Button("Back") { setup.step = previous }
                 }
                 Spacer()
-                if setup.step == .tryTyping {
-                    Button("Finish without testing") {
+                if setup.step == .tryTyping && !setup.didAcceptCompletion {
+                    Button("Skip Test") {
                         if setup.finish(skipTypingTest: true) { onFinish() }
-                    }
-                    .disabled(!(engineReady || setup.useBasicCompletions) || !(permissions.isReady || setup.playgroundOnly))
+                    }.disabled(!canProceedWithModel || !hasAccess)
                 }
-                Button(setup.step == .welcome ? "Get Started" : (setup.step == .tryTyping ? "Finish Setup" : "Continue")) {
+                Button(setup.step == .tryTyping ? "Finish" : "Continue") {
                     if setup.step == .tryTyping {
                         if setup.finish() { onFinish() }
-                    } else { setup.step = SetupStep(rawValue: setup.step.rawValue + 1)! }
+                    } else if let next = SetupStep(rawValue: setup.step.rawValue + 1) {
+                        setup.step = next
+                    }
                 }
+                .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent).disabled(!canContinue)
-            }.padding(20)
+            }.controlSize(.large).padding(20)
         }
-        .frame(width: 820, height: 680)
-        .onAppear { permissions.startMonitoring() }
-        .onChange(of: models.selectedModel) { _, model in
+        .frame(width: 700, height: 580)
+        .onAppear {
+            permissions.startMonitoring()
+            if setup.useBasicCompletions && settings.activeProvider == .localEmbedded && models.activeModelPath() == nil {
+                ModelSelection.activate(.mock)
+            }
+        }
+        .onChange(of: models.selectedModel) { _, _ in
             setup.verifiedModelID = nil
-            setup.useBasicCompletions = false
-            modelTestMessage = nil; modelTestError = nil
-            modelTestTask?.cancel(); isTestingModel = false
-            if settings.activeProvider == .localEmbedded, let path = models.activeModelPath() { engine.startServer(for: path) }
-            else if settings.activeProvider == .localEmbedded { engine.stopServer(reason: "Choose Download to set up this model") }
+            modelTestMessage = nil
+            modelTestError = nil
+            modelTestTask?.cancel()
+            isTestingModel = false
         }
         .onDisappear { modelTestTask?.cancel() }
     }
 
+    private var stepIndicator: some View {
+        HStack(spacing: 12) {
+            ForEach(SetupStep.allCases, id: \.rawValue) { step in
+                let current = step == setup.step
+                let completed = step.rawValue < setup.step.rawValue
+                if step != .welcome {
+                    Rectangle().fill(.quaternary).frame(height: 1).accessibilityHidden(true)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: completed ? "checkmark.circle.fill" : "\(step.rawValue + 1).circle\(current ? ".fill" : "")")
+                        .font(.title3).foregroundStyle(current || completed ? Color.accentColor : Color.secondary)
+                    Text(step.title).fontWeight(current ? .semibold : .regular)
+                        .foregroundStyle(current ? .primary : .secondary)
+                }.fixedSize().accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(current ? .isSelected : [])
+            }
+        }
+    }
+
     private var welcome: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text("Set up FreeTypist").font(.largeTitle.weight(.semibold))
-            Text("Get a local writing model ready, allow access to other apps, then try a completion. Your writing stays on this Mac.")
-                .font(.title3).foregroundColor(.secondary)
-            Divider().padding(.vertical, 8)
-            Text("Writing defaults").font(.headline)
-            Toggle("Enable inline completions", isOn: $settings.isEnabled)
-            Toggle("Suggest spelling and contraction fixes", isOn: $settings.showSuggestedTypoFixes)
-            Toggle("Enable emoji shortcuts, such as :rocket: → 🚀", isOn: $settings.enableEmojiSuggestions)
-            Text("You can adjust writing style, abbreviations and per-app rules later in Settings.").font(.callout).foregroundColor(.secondary)
-            Spacer()
-            Text("Only the text around your cursor is needed for suggestions. Optional clipboard and surrounding-window context are off for new installations; you can enable them in General.")
-                .font(.callout).foregroundColor(.secondary)
+        VStack(spacing: 20) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 90, height: 90)
+                .clipShape(RoundedRectangle(cornerRadius: 20)).accessibilityHidden(true)
+            VStack(spacing: 6) {
+                Text("Welcome to FreeTypist").font(.largeTitle.bold())
+                Text(settings.activeProvider == .tailscale
+                     ? "Suggestions use \(settings.tailscalePeerName) over Tailscale."
+                     : "Suggestions run on this Mac.").font(.title3).foregroundStyle(.secondary)
+            }
+            VStack(spacing: 12) {
+                preference("Inline suggestions", enabled: $settings.isEnabled)
+                Divider()
+                preference("Spelling and contraction fixes", enabled: $settings.showSuggestedTypoFixes)
+                Divider()
+                preference("Emoji shortcuts", enabled: $settings.enableEmojiSuggestions)
+            }
+            .toggleStyle(.switch).frame(width: 360).padding(.top, 12)
+        }
+    }
+
+    private func preference(_ label: String, enabled: Binding<Bool>) -> some View {
+        Toggle(isOn: enabled) {
+            Text(label).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private var modelSetup: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Choose your local AI").font(.largeTitle.weight(.semibold))
-            Text("Recommended for this \(SystemResourceMonitor.shared.totalSystemMemoryGB) GB Mac: \(models.recommendedModel.displayName). It balances memory use and response time for short writing suggestions.")
-                .foregroundColor(.secondary)
-            Picker("Local model", selection: $models.selectedModel) {
-                ForEach(models.availableModels) { model in
-                    Text(model.displayName + (model.id == models.recommendedModel.id ? " · Recommended" : "")).tag(model)
+        VStack(spacing: 18) {
+            Text("Choose a model").font(.largeTitle.bold())
+            if settings.activeProvider == .localEmbedded {
+                Text("\(SystemResourceMonitor.shared.cpuChipName) · \(SystemResourceMonitor.shared.totalSystemMemoryGB) GB memory")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 18) {
+                    LocalModelControls(inSetup: true).disabled(isTestingModel)
+                    if isTestingModel {
+                        HStack { ProgressView().controlSize(.small); Text("Checking suggestions…") }
+                    } else if let error = modelTestError {
+                        Text(error).foregroundStyle(.red)
+                        Button("Try Again") { testModel() }.disabled(!engineReady)
+                    } else if modelChecked {
+                        Label(modelTestMessage ?? "Model ready", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                    Divider()
+                    Button("Use Built-in Predictor") { ModelSelection.activate(.mock) }
+                        .disabled(models.isDownloading || isTestingModel)
                 }
-            }.disabled(models.isDownloading || isTestingModel)
-            if models.selectedModel.id != models.recommendedModel.id {
-                Button("Use Recommended Model") { models.selectedModel = models.recommendedModel }
-                    .disabled(models.isDownloading || isTestingModel)
-            }
-            Text("Download once, then use it offline. The model stays on your Mac between app updates. No API key or account is needed.")
-                .font(.callout).foregroundColor(.secondary)
-            Divider()
-            if models.isDownloading {
-                ProgressView(value: models.downloadProgress)
-                Text(models.downloadStatusMessage).font(.callout).foregroundColor(.secondary)
-                Button("Cancel Download") { models.cancelDownload() }
-            } else if models.isModelDownloaded(models.selectedModel) {
-                Text(engineReady ? "\(models.selectedModel.name) is running on this Mac." : engine.serverStatus).font(.callout)
-                if !engineReady {
-                    Button(engine.isStarting ? "Loading Model…" : "Start Local Model") { startModel() }
-                        .disabled(engine.isStarting)
+                .frame(maxWidth: 480).padding(.top, 12)
+                .onChange(of: engineReady, initial: true) { _, ready in
+                    if ready && !modelChecked && !isTestingModel { testModel() }
                 }
-                Button(isTestingModel ? "Testing Model…" : "Test Local Model") { testModel() }
-                    .disabled(!engineReady || isTestingModel)
             } else {
-                Button("Download \(models.selectedModel.name) (\(models.selectedModel.sizeText))") {
-                    settings.activeProvider = .localEmbedded
-                    setup.useBasicCompletions = false
-                    models.startDownload(model: models.selectedModel)
-                }.buttonStyle(.borderedProminent)
-            }
-            if let error = models.downloadError { Text(error).foregroundColor(.red).font(.callout) }
-            if let error = modelTestError { Text(error).foregroundColor(.red).font(.callout) }
-            if let message = modelTestMessage { Text(message).foregroundColor(.green).font(.callout) }
-            else if modelChecked { Text("This model has passed the local generation check.").foregroundColor(.green).font(.callout) }
-            Spacer()
-            Toggle("Use basic completions for now; set up AI later", isOn: $setup.useBasicCompletions)
-                .disabled(models.isDownloading || isTestingModel)
-            if setup.useBasicCompletions {
-                Text("The built-in predictor and shortcuts work without a model. AI generation will be available after you download one.")
-                    .font(.caption).foregroundColor(.secondary)
+                Text(settings.activeProvider == .mock ? "Built-in predictor" : settings.modelName).font(.title3)
+                if settings.activeProvider == .tailscale { Text(settings.tailscalePeerName).foregroundStyle(.secondary) }
+                Button("Choose a Model on This Mac…") { ModelSelection.activate(.localEmbedded) }
             }
         }
     }
 
     private var accessibilitySetup: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Use FreeTypist in other apps").font(.largeTitle.weight(.semibold))
-                PermissionsView()
-                Toggle("Use only the Playground for now", isOn: $setup.playgroundOnly)
-                if setup.playgroundOnly && !permissions.isReady {
-                    Text("Suggestions will work inside FreeTypist. Come back to Setup to enable them in other apps.")
-                        .font(.callout).foregroundColor(.secondary)
-                }
-            }
+            VStack(alignment: .leading, spacing: 22) {
+                Text("Typing in other apps").font(.largeTitle.bold())
+                if !settings.playgroundOnly { PermissionsView() }
+                Divider()
+                preference("Playground only", enabled: $settings.playgroundOnly).toggleStyle(.switch)
+            }.frame(maxWidth: 500).padding(.vertical, 34).frame(maxWidth: .infinity)
         }
     }
 
     private var typingCheck: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Try a completion").font(.title.weight(.semibold))
-            Text("Click in the text below and press Tab to accept a suggestion. Option–Tab accepts one word; Escape dismisses it.")
-                .foregroundColor(.secondary).font(.callout)
-            PlaygroundView(isSetup: true, onAccepted: { setup.didAcceptCompletion = true })
-            Text(setup.didAcceptCompletion
-                 ? (permissions.isReady ? "Completion accepted. Next, try typing in TextEdit using the menu-bar app." : "Completion accepted. The Playground is ready; allow Accessibility in Setup to use suggestions in other apps.")
-                 : "This checks typing inside FreeTypist. Accessibility access is needed to use suggestions in TextEdit and other apps.")
-                .font(.callout).foregroundColor(setup.didAcceptCompletion ? .green : .secondary)
-            if !engineReady && !setup.useBasicCompletions {
-                HStack {
-                    Text("The local model is not running.").font(.callout).foregroundColor(.secondary)
-                    Button("Check Local AI") { setup.step = .model }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Try a suggestion").font(.title.bold())
+                Spacer()
+                if setup.didAcceptCompletion {
+                    Label("Accepted", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                } else if !settings.isEnabled {
+                    Button("Enable Suggestions") { settings.isEnabled = true }
                 }
             }
-            if !permissions.isReady && !setup.playgroundOnly {
-                Button("Check Accessibility Access") { setup.step = .accessibility }
-            }
+            PlaygroundView(draft: draft, isSetup: true, onAccepted: { setup.didAcceptCompletion = true })
+            if !canProceedWithModel { Button("Check Model") { setup.step = .model } }
+            if !hasAccess { Button("Check Accessibility") { setup.step = .accessibility } }
         }
-    }
-
-    private func startModel() {
-        settings.activeProvider = .localEmbedded
-        if let path = models.activeModelPath() { engine.startServer(for: path) }
     }
 
     private func testModel() {
@@ -203,10 +205,14 @@ struct SetupView: View {
                 let result = try await EmbeddedLocalProvider(allowFallback: false).complete(
                     context: PromptContext(precedingText: "Thank you for ", maxWords: 4), settings: testSettings)
                 try Task.checkCancellation()
-                guard models.selectedModel.id == modelID, engineReady else { return }
+                guard models.selectedModel.id == modelID, engineReady, settings.activeProvider == .localEmbedded else { return }
+                guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    modelTestError = "No suggestion returned. Try again or choose another model."
+                    return
+                }
                 setup.verifiedModelID = modelID
                 setup.useBasicCompletions = false
-                modelTestMessage = "Local AI responded in \(result.latencyMs) ms: “\(result.text.trimmingCharacters(in: .whitespacesAndNewlines))”"
+                modelTestMessage = "Model ready · \(result.latencyMs) ms"
             } catch is CancellationError { }
             catch { if models.selectedModel.id == modelID { modelTestError = error.localizedDescription } }
         }

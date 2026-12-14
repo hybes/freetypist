@@ -4,12 +4,29 @@ public struct GhostTextView: View {
     @ObservedObject private var replacementFeedback = ReplacementFeedback.shared
     @ObservedObject var engine = CompletionEngine.shared
     @ObservedObject var settings = AppSettings.shared
-    private let fontSize: CGFloat
+    let style: InlineTextStyle
+    let detached: Bool
 
-    public init(fontSize: CGFloat = 13.5) { self.fontSize = fontSize }
+    public init(fontSize: CGFloat = 13.5) {
+        self.init(style: InlineTextStyle(pointSize: fontSize), detached: false)
+    }
+
+    init(style: InlineTextStyle, detached: Bool) {
+        self.style = style
+        self.detached = detached
+    }
 
     private var effectiveFontSize: CGFloat {
-        min(max(fontSize + CGFloat(settings.ghostFontSizeOffset), 11), 22)
+        min(max(style.pointSize + CGFloat(settings.ghostFontSizeOffset), 11), 22)
+    }
+
+    private var inlineColor: Color {
+        // The editor may use a dark canvas on a light desktop, or vice versa.
+        if settings.ghostTextColorPreset == .systemGray,
+           let gray = style.foreground?.usingColorSpace(.genericGray) {
+            return Color(white: gray.whiteComponent).opacity(settings.ghostTextOpacity)
+        }
+        return settings.ghostTextColorPreset.swiftUIColor.opacity(settings.ghostTextOpacity)
     }
 
     public var body: some View {
@@ -81,7 +98,17 @@ public struct GhostTextView: View {
                         .fill(.ultraThinMaterial)
                 )
             } else if let suggestion = engine.currentSuggestion, !suggestion.remainingText.isEmpty {
-                if settings.showShortcutBadges {
+                if detached && !settings.showShortcutBadges {
+                    Text(suggestion.remainingText)
+                        .font(.system(size: effectiveFontSize))
+                        .foregroundStyle(Color(nsColor: .textColor))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 640, alignment: .leading)
+                        .padding(.horizontal, 7).padding(.vertical, 4)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.separator))
+                        .fixedSize()
+                } else if settings.showShortcutBadges {
                     // Optional HUD pill style when user explicitly enables shortcut badges
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(suggestion.remainingText)
@@ -103,10 +130,9 @@ public struct GhostTextView: View {
                     )
                     .fixedSize(horizontal: true, vertical: true)
                 } else {
-                    // Default Cotypist-style pure inline ghost text directly inside the input at the cursor
-                    Text(suggestion.remainingText)
-                        .font(.system(size: effectiveFontSize, weight: .regular, design: .default))
-                        .foregroundColor(settings.ghostTextColorPreset.swiftUIColor.opacity(settings.ghostTextOpacity))
+                    Text(style.inlineText(suggestion.remainingText))
+                        .font(Font(style.font(offset: settings.ghostFontSizeOffset)))
+                        .foregroundColor(inlineColor)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .padding(0)

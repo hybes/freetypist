@@ -6,9 +6,9 @@ enum SetupStep: Int, CaseIterable {
     var title: String {
         switch self {
         case .welcome: "Welcome"
-        case .model: "Local AI"
+        case .model: "Model"
         case .accessibility: "Accessibility"
-        case .tryTyping: "Try it"
+        case .tryTyping: "Try typing"
         }
     }
 }
@@ -19,7 +19,6 @@ final class SetupState: ObservableObject {
     @Published var step: SetupStep { didSet { defaults.set(step.rawValue, forKey: "ft_setupStep") } }
     @Published private(set) var isCompleted: Bool
     @Published var useBasicCompletions: Bool { didSet { defaults.set(useBasicCompletions, forKey: "ft_setupBasicMode") } }
-    @Published var playgroundOnly: Bool { didSet { defaults.set(playgroundOnly, forKey: "ft_setupPlaygroundOnly") } }
     @Published var didAcceptCompletion = false
     @Published var verifiedModelID: String? { didSet { defaults.set(verifiedModelID, forKey: "ft_setupVerifiedModelID") } }
     private let defaults: UserDefaults
@@ -29,7 +28,6 @@ final class SetupState: ObservableObject {
         self.step = SetupStep(rawValue: defaults.integer(forKey: "ft_setupStep")) ?? .welcome
         self.isCompleted = defaults.integer(forKey: "ft_setupVersion") >= 1
         self.useBasicCompletions = defaults.bool(forKey: "ft_setupBasicMode")
-        self.playgroundOnly = defaults.bool(forKey: "ft_setupPlaygroundOnly")
         self.verifiedModelID = defaults.string(forKey: "ft_setupVerifiedModelID")
     }
 

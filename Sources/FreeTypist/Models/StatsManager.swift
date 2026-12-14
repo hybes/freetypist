@@ -59,12 +59,13 @@ public struct DayStatsRecord: Identifiable, Codable, Equatable, Sendable {
 public final class StatsManager: ObservableObject, @unchecked Sendable {
     public static let shared = StatsManager()
 
-    @Published public var totalWordsSaved: Int { didSet { save() } }
-    @Published public var totalCharactersSaved: Int { didSet { save() } }
-    @Published public var totalCompletionsAccepted: Int { didSet { save() } }
-    @Published public var totalCompletionsShown: Int { didSet { save() } }
-    @Published public var todayCompletionsAccepted: Int { didSet { save() } }
-    @Published public var todayWordsSaved: Int { didSet { save() } }
+    // Save once per event, after all related counts have been updated.
+    @Published public private(set) var totalWordsSaved: Int
+    @Published public private(set) var totalCharactersSaved: Int
+    @Published public private(set) var totalCompletionsAccepted: Int
+    @Published public private(set) var totalCompletionsShown: Int
+    @Published public private(set) var todayCompletionsAccepted: Int
+    @Published public private(set) var todayWordsSaved: Int
     @Published public var dailyHistory: [DayStatsRecord] = []
     @Published public var appWordsBreakdown: [String: Int] = [:]
     @Published public var sourceBreakdown: [String: Int] = [:]
@@ -76,11 +77,13 @@ public final class StatsManager: ObservableObject, @unchecked Sendable {
     ]
 
     private let userDefaults: UserDefaults
+    private let settings: AppSettings
     private var lastDateString: String
 
     private let statsFileURL: URL
 
-    init(userDefaults: UserDefaults = AppStorage.defaults, statsFileURL: URL? = nil) {
+    init(userDefaults: UserDefaults = AppStorage.defaults, statsFileURL: URL? = nil, settings: AppSettings = .shared) {
+        self.settings = settings
         self.userDefaults = userDefaults
         self.statsFileURL = statsFileURL ?? AppStorage.directory.appendingPathComponent("completionStats.json")
         let todayStr = StatsManager.currentDayString()
@@ -113,15 +116,21 @@ public final class StatsManager: ObservableObject, @unchecked Sendable {
         loadDailyHistory()
     }
 
-    public static func currentDayString(for date: Date = Date()) -> String {
+    private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    public static func currentDayString(for date: Date = Date()) -> String {
+        dayFormatter.string(from: date)
     }
 
     public func recordShown(latencyMs: Int, fromCache: Bool = false) {
+        guard settings.recordUsageStatistics else { return }
         checkDayRollover()
         totalCompletionsShown += 1
 
@@ -137,7 +146,7 @@ public final class StatsManager: ObservableObject, @unchecked Sendable {
         }
         latencyBuckets[bucket, default: 0] += 1
 
-        let today = Self.currentDayString()
+        let today = lastDateString
         if let idx = dailyHistory.firstIndex(where: { $0.dateString == today }) {
             let count = dailyHistory[idx].completionsShown
             dailyHistory[idx].avgLatencyMs = (dailyHistory[idx].avgLatencyMs * count + max(0, latencyMs)) / (count + 1)
@@ -161,6 +170,7 @@ public final class StatsManager: ObservableObject, @unchecked Sendable {
     }
 
     public func recordAccepted(text: String, appName: String = "App", source: String = "On-Device Engine") {
+        guard settings.recordUsageStatistics else { return }
         checkDayRollover()
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let words = text.split { $0.isWhitespace }.count
@@ -174,7 +184,7 @@ public final class StatsManager: ObservableObject, @unchecked Sendable {
         appWordsBreakdown[appName, default: 0] += words
         sourceBreakdown[source, default: 0] += words
 
-        let today = Self.currentDayString()
+        let today = lastDateString
         if let idx = dailyHistory.firstIndex(where: { $0.dateString == today }) {
             dailyHistory[idx].completionsAccepted += 1
             dailyHistory[idx].wordsSaved += words
@@ -303,9 +313,7 @@ public final class StatsManager: ObservableObject, @unchecked Sendable {
     private func saveDailyHistory() {
         let trimmed = Array(dailyHistory.sorted { $0.dateString < $1.dateString }.suffix(90))
         self.dailyHistory = trimmed
-        if let data = try? JSONEncoder().encode(trimmed) {
-            try? data.write(to: statsFileURL, options: .atomic)
-        }
+        try? AppStorage.writePrivateJSON(trimmed, to: statsFileURL)
     }
 
     public func importCotypistStats(

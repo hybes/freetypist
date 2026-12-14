@@ -1,4 +1,21 @@
 import Foundation
+import CryptoKit
+
+/// Each engine request can resolve through the model, a cache hit or the
+/// built-in predictor. Keep that information local to its task, including
+/// nested fallback calls, so concurrent editors never share attribution.
+@MainActor
+final class PredictionOrigin {
+    @TaskLocal static var current: PredictionOrigin?
+
+    private(set) var provider: AIProviderType
+    private(set) var cached = false
+
+    init(provider: AIProviderType) { self.provider = provider }
+
+    func usedPredictor() { provider = .mock }
+    func usedCache() { cached = true }
+}
 
 public protocol ModelProvider: Sendable {
     func complete(context: PromptContext, settings: AppSettings) async throws -> (text: String, latencyMs: Int)
@@ -19,23 +36,76 @@ struct CompletionStream {
     private(set) var rawText = ""
     private(set) var finished = false
     private(set) var truncated = false
+    private(set) var declined = false
+    private var minimumLogProbability: Double?
+    private var prefixBytes = 0
 
-    mutating func consume(_ line: String) throws {
-        guard line.hasPrefix("data:") else { return }
+    init() {}
+
+    init(context: PromptContext, prompt: CompletionPrompt) {
+        guard context.isAutomatic else { return }
+        // After a sentence or a dash there are many possible new thoughts.
+        // Require more evidence before suggesting one unprompted.
+        let atBreak = context.precedingText.last(where: { !$0.isWhitespace })
+            .map { "-–—.?!".contains($0) } ?? false
+        minimumLogProbability = log(atBreak ? 0.20 : 0.08)
+        prefixBytes = prompt.regeneratedPrefix.utf8.count
+    }
+
+    private mutating func shouldDecline(_ choice: [String: Any], content: String) -> Bool {
+        guard let minimumLogProbability, !content.isEmpty else { return false }
+        let scores = choice["logprobs"] as? [String: Any]
+        guard let tokens = scores?["content"] as? [[String: Any]], !tokens.isEmpty else {
+            // Older runtimes may omit token scores. Never judge a later word
+            // after the first one has already been offered.
+            self.minimumLogProbability = nil
+            return false
+        }
+        var offset = rawText.utf8.count
+        for token in tokens {
+            guard let piece = token["token"] as? String else { continue }
+            defer { offset += piece.utf8.count }
+            // Grammar forces the already typed stem. A token spanning that
+            // boundary, or a suffix finishing the word, isn't a next-word guess.
+            if offset + piece.utf8.count <= prefixBytes { continue }
+            if prefixBytes > 0, offset < prefixBytes || (offset == prefixBytes && piece.first?.isWhitespace != true) {
+                self.minimumLogProbability = nil
+                return false
+            }
+            guard piece.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+            self.minimumLogProbability = nil
+            guard let score = token["logprob"] as? Double else { return false }
+            return score < minimumLogProbability
+        }
+        return false
+    }
+
+    /// A partial token cannot advance the visible word boundary.
+    @discardableResult
+    mutating func consume(_ line: String) throws -> Bool {
+        guard line.hasPrefix("data:") else { return false }
         let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if data == "[DONE]" { finished = true; return }
-        guard !data.isEmpty else { return }
+        if data == "[DONE]" { finished = true; return true }
+        guard !data.isEmpty else { return false }
         let json = try JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any]
         if json?["error"] != nil { throw URLError(.badServerResponse) }
-        guard let choice = (json?["choices"] as? [[String: Any]])?.first else { return }
-        if let content = (choice["delta"] as? [String: Any])?["content"] as? String { rawText += content }
+        guard let choice = (json?["choices"] as? [[String: Any]])?.first else { return false }
+        let content = (choice["delta"] as? [String: Any])?["content"] as? String ?? ""
+        if shouldDecline(choice, content: content) {
+            declined = true
+            finished = true
+            return true
+        }
+        rawText += content
         if let reason = choice["finish_reason"] as? String {
             finished = true
             truncated = reason == "length"
         }
+        return finished || content.contains(where: \.isWhitespace)
     }
 
     func completion(context: PromptContext, prompt: CompletionPrompt? = nil) -> String {
+        guard !declined else { return "" }
         let prompt = prompt ?? PromptBuilder.completionPrompt(context: context)
         var content = PromptBuilder.stripModelControlText(rawText)
         if let draft = prompt.prefill, !draft.isEmpty {
@@ -106,7 +176,7 @@ public struct ModelProviderFactory {
         switch type {
         case .localEmbedded:
             return EmbeddedLocalProvider()
-        case .ollama:
+        case .ollama, .tailscale:
             return OllamaProvider()
         case .mock:
             return MockProvider()
@@ -114,7 +184,7 @@ public struct ModelProviderFactory {
     }
 }
 
-// MARK: - On-Device Embedded Local Provider (Cotypist Replica Engine)
+// MARK: - On-Device Embedded Local Provider
 public struct EmbeddedLocalProvider: ModelProvider {
     private let allowFallback: Bool
     public init(allowFallback: Bool = true) { self.allowFallback = allowFallback }
@@ -134,47 +204,46 @@ public struct EmbeddedLocalProvider: ModelProvider {
     public func complete(context: PromptContext, settings: AppSettings,
                          onProgress: @escaping @Sendable (String, Int) async -> Void) async throws -> (text: String, latencyMs: Int) {
         try Task.checkCancellation()
-        let modelIdentity = await MainActor.run {
-            LocalInferenceService.shared.currentLoadedModelPath ?? LocalModelManager.shared.selectedModel.id
+        let server = await MainActor.run {
+            let service = LocalInferenceService.shared
+            service.markActivity()
+            return (ready: service.isServerRunning, url: service.baseURL, token: service.authorizationToken,
+                    model: service.currentLoadedModelPath ?? LocalModelManager.shared.selectedModel.id,
+                    onBattery: SystemResourceMonitor.shared.isOnBatteryPower)
         }
-        let onBattery = await MainActor.run { SystemResourceMonitor.shared.isOnBatteryPower }
-        let keyParts = [PromptBuilder.buildSystemPrompt(context: context), PromptBuilder.buildUserPrompt(context: context),
-                        modelIdentity, settings.selectedLoRAAdapterPath, String(settings.temperature), String(settings.topP),
-                        String(settings.topK), String(settings.repeatPenalty), settings.personalizationStrength.rawValue,
-                        String(onBattery && settings.batteryShorterCompletions)]
-        let cacheKey = String(decoding: try JSONEncoder().encode(keyParts), as: UTF8.self)
-        if allowFallback, let cached = CompletionLRUCache.shared.get(forKey: cacheKey) { return (cached, 1) }
-
-        let serverReady = await MainActor.run {
-            LocalInferenceService.shared.markActivity()
-            return LocalInferenceService.shared.isServerRunning
-        }
-
-        if !serverReady {
+        try Task.checkCancellation()
+        guard server.ready, let url = URL(string: server.url + "/chat/completions") else {
             return try await fallback(context: context, settings: settings)
         }
 
         let startTime = DispatchTime.now()
-        let baseURL = await MainActor.run { LocalInferenceService.shared.baseURL }
-        guard let url = URL(string: baseURL + "/chat/completions") else {
-            return try await fallback(context: context, settings: settings)
-        }
-
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let token = await MainActor.run { LocalInferenceService.shared.authorizationToken }
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(server.token)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 3.5
 
         let effectiveMaxTokens: Int
-        if onBattery && settings.batteryShorterCompletions {
+        if server.onBattery && settings.batteryShorterCompletions {
             effectiveMaxTokens = min(14, settings.completionLength.maxTokens)
         } else {
             effectiveMaxTokens = settings.completionLength.maxTokens
         }
 
         let prompt = PromptBuilder.completionPrompt(context: context)
+        // Use the prompt we actually send, including the requested output limit.
+        // This avoids re-reading and scrubbing the same draft for the cache.
+        let keyParts = prompt.messages.map { $0["content"] ?? "" } + [
+            prompt.grammar ?? "", server.model, settings.selectedLoRAAdapterPath, String(settings.temperature),
+            String(settings.topP), String(settings.topK), String(settings.repeatPenalty),
+            String(context.maxWords), String(effectiveMaxTokens), String(context.isAutomatic)
+        ]
+        // The cache never needs to retain the writer's draft or other context.
+        let cacheKey = Data(SHA256.hash(data: try JSONEncoder().encode(keyParts))).base64EncodedString()
+        if allowFallback, let cached = CompletionLRUCache.shared.get(forKey: cacheKey) {
+            await PredictionOrigin.current?.usedCache()
+            return (cached, elapsedMilliseconds())
+        }
         var body: [String: Any] = [
             "messages": prompt.messages,
             "max_tokens": min(effectiveMaxTokens, max(8, context.maxWords * 2 + 4)) + (prompt.regeneratedPrefix.isEmpty ? 0 : 8),
@@ -190,6 +259,10 @@ public struct EmbeddedLocalProvider: ModelProvider {
             "stream": true
         ]
         if let grammar = prompt.grammar { body["grammar"] = grammar }
+        if context.isAutomatic {
+            body["logprobs"] = true
+            body["top_logprobs"] = 1
+        }
 
         var lastShown = ""
         func elapsedMilliseconds() -> Int {
@@ -197,28 +270,32 @@ public struct EmbeddedLocalProvider: ModelProvider {
         }
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            try Task.checkCancellation()
+            let (bytes, response) = try await PrivateInferenceSession.shared.bytes(for: request)
+            defer { bytes.task.cancel() }
             try Task.checkCancellation()
 
             guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-                bytes.task.cancel()
                 return try await fallback(context: context, settings: settings)
             }
 
-            defer { bytes.task.cancel() }
-            var stream = CompletionStream()
+            var stream = CompletionStream(context: context, prompt: prompt)
+            var cleaned = ""
             for try await line in bytes.lines {
                 try Task.checkCancellation()
-                try stream.consume(line)
-                let partial = stream.completion(context: context, prompt: prompt)
-                if !partial.trimmingCharacters(in: .whitespaces).isEmpty, partial != lastShown {
-                    lastShown = partial
-                    await onProgress(partial, elapsedMilliseconds())
+                guard try stream.consume(line) else { continue }
+                cleaned = stream.completion(context: context, prompt: prompt)
+                // Release the single inference slot as soon as the requested
+                // number of complete words is visible.
+                let limited = PromptBuilder.finishAtWordLimit(cleaned, maxWords: context.maxWords)
+                if let limited { cleaned = limited }
+                if !cleaned.trimmingCharacters(in: .whitespaces).isEmpty, cleaned != lastShown {
+                    lastShown = cleaned
+                    await onProgress(cleaned, elapsedMilliseconds())
                 }
-                if stream.finished { break }
+                if stream.finished || limited != nil { break }
             }
             try Task.checkCancellation()
-            let cleaned = stream.completion(context: context, prompt: prompt)
             if allowFallback, !cleaned.isEmpty { CompletionLRUCache.shared.set(cleaned, forKey: cacheKey) }
             // An empty or rejected model result means there is no useful suggestion.
             // Do not replace it with an unrelated memorised phrase.
@@ -242,7 +319,7 @@ public struct EmbeddedLocalProvider: ModelProvider {
         req.timeoutInterval = 2.0
 
         do {
-            let (_, response) = try await URLSession.shared.data(for: req)
+            let (_, response) = try await PrivateInferenceSession.shared.data(for: req)
             let endTime = DispatchTime.now()
             let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
 
@@ -257,390 +334,19 @@ public struct EmbeddedLocalProvider: ModelProvider {
     }
 }
 
-// MARK: - Ollama Provider
-public struct OllamaProvider: ModelProvider {
-    public init() {}
-
-    public func complete(context: PromptContext, settings: AppSettings) async throws -> (text: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        let baseURL = (settings.activeProvider == .ollama ? settings.baseURL : AIProviderType.ollama.defaultBaseURL).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(baseURL)/api/generate") else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 5.0
-
-        let systemPrompt = PromptBuilder.buildSystemPrompt(context: context)
-        let userPrompt = PromptBuilder.buildUserPrompt(context: context)
-
-        let body: [String: Any] = [
-            "model": settings.activeProvider == .ollama && !settings.modelName.isEmpty ? settings.modelName : AIProviderType.ollama.defaultModel,
-            "system": systemPrompt,
-            "prompt": userPrompt,
-            "stream": false,
-            "options": [
-                "temperature": settings.temperature,
-                "num_predict": settings.completionLength.maxTokens
-            ]
-        ]
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let endTime = DispatchTime.now()
-        let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-        guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-            let errorText = String(data: data, encoding: .utf8) ?? "Unknown HTTP error"
-            throw NSError(domain: "OllamaError", code: (response as? HTTPURLResponse)?.statusCode ?? 500, userInfo: [NSLocalizedDescriptionKey: errorText])
-        }
-
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let rawResponse = json["response"] as? String {
-            let cleaned = PromptBuilder.cleanCompletionText(rawResponse, precedingText: context.precedingText, maxWords: context.maxWords)
-            if !cleaned.isEmpty {
-                return (cleaned, latencyMs)
-            }
-        }
-
-        return try await MockProvider().complete(context: context, settings: settings)
-    }
-
-    public func testConnection(settings: AppSettings) async throws -> (success: Bool, message: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        let baseURL = (settings.activeProvider == .ollama ? settings.baseURL : AIProviderType.ollama.defaultBaseURL).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(baseURL)/api/tags") else {
-            return (false, "Invalid URL: \(baseURL)", 0)
-        }
-
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3.0
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let endTime = DispatchTime.now()
-            let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-            guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-                return (false, "Ollama returned status \((response as? HTTPURLResponse)?.statusCode ?? 0)", latencyMs)
-            }
-
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let models = json["models"] as? [[String: Any]] {
-                let modelNames = models.compactMap { $0["name"] as? String }
-                let msg = "Connected! Found \(modelNames.count) local models: " + modelNames.prefix(3).joined(separator: ", ")
-                return (true, msg, latencyMs)
-            }
-            return (true, "Connected to Ollama successfully (\(latencyMs)ms)", latencyMs)
-        } catch {
-            return (false, "Could not reach Ollama at \(baseURL): \(error.localizedDescription)", 0)
-        }
-    }
-}
-
-// MARK: - OpenAI-Compatible Provider (LM Studio, Groq, OpenAI, DeepSeek, LocalAI)
-public struct OpenAICompatibleProvider: ModelProvider {
-    public init() {}
-
-    private func normalizedURL(baseURL: String) -> URL? {
-        var base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !base.hasSuffix("/v1") && !base.contains("/v1/") && !base.hasSuffix("/chat/completions") {
-            base += "/v1"
-        }
-        if !base.hasSuffix("/chat/completions") {
-            base += "/chat/completions"
-        }
-        return URL(string: base)
-    }
-
-    public func complete(context: PromptContext, settings: AppSettings) async throws -> (text: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        guard let url = normalizedURL(baseURL: settings.baseURL) else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !settings.apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
-            request.setValue("Bearer \(settings.apiKey.trimmingCharacters(in: .whitespaces))", forHTTPHeaderField: "Authorization")
-        }
-        request.timeoutInterval = 4.0
-
-        let systemPrompt = PromptBuilder.buildSystemPrompt(context: context)
-        let userPrompt = PromptBuilder.buildUserPrompt(context: context)
-
-        let body: [String: Any] = [
-            "model": settings.modelName,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userPrompt]
-            ],
-            "max_tokens": settings.completionLength.maxTokens,
-            "temperature": settings.temperature,
-            "stream": false
-        ]
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let endTime = DispatchTime.now()
-        let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-        guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-            let errorText = String(data: data, encoding: .utf8) ?? "Unknown HTTP error"
-            throw NSError(domain: "OpenAIError", code: (response as? HTTPURLResponse)?.statusCode ?? 500, userInfo: [NSLocalizedDescriptionKey: errorText])
-        }
-
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let choices = json["choices"] as? [[String: Any]],
-           let firstChoice = choices.first,
-           let message = firstChoice["message"] as? [String: Any],
-           let content = message["content"] as? String {
-            let cleaned = PromptBuilder.cleanCompletionText(content, precedingText: context.precedingText, maxWords: context.maxWords)
-            return (cleaned, latencyMs)
-        }
-
-        return ("", latencyMs)
-    }
-
-    public func testConnection(settings: AppSettings) async throws -> (success: Bool, message: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        guard let url = normalizedURL(baseURL: settings.baseURL) else {
-            return (false, "Invalid endpoint URL: \(settings.baseURL)", 0)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !settings.apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
-            request.setValue("Bearer \(settings.apiKey.trimmingCharacters(in: .whitespaces))", forHTTPHeaderField: "Authorization")
-        }
-        request.timeoutInterval = 4.0
-
-        let body: [String: Any] = [
-            "model": settings.modelName,
-            "messages": [
-                ["role": "user", "content": "Hi"]
-            ],
-            "max_tokens": 5
-        ]
-
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let endTime = DispatchTime.now()
-            let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-            guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-                let errorText = String(data: data, encoding: .utf8) ?? "Error code \((response as? HTTPURLResponse)?.statusCode ?? 0)"
-                return (false, "API returned error: \(errorText)", latencyMs)
-            }
-
-            return (true, "Connection successful! Latency: \(latencyMs)ms", latencyMs)
-        } catch {
-            return (false, "Connection failed: \(error.localizedDescription)", 0)
-        }
-    }
-}
-
-// MARK: - Anthropic Provider
-public struct AnthropicProvider: ModelProvider {
-    public init() {}
-
-    public func complete(context: PromptContext, settings: AppSettings) async throws -> (text: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        guard let url = URL(string: "https://api.anthropic.com/v1/messages") else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(settings.apiKey.trimmingCharacters(in: .whitespaces), forHTTPHeaderField: "x-api-key")
-        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        request.timeoutInterval = 4.0
-
-        let systemPrompt = PromptBuilder.buildSystemPrompt(context: context)
-        let userPrompt = PromptBuilder.buildUserPrompt(context: context)
-
-        let body: [String: Any] = [
-            "model": settings.modelName.isEmpty ? "claude-3-5-haiku-20241022" : settings.modelName,
-            "system": systemPrompt,
-            "messages": [
-                ["role": "user", "content": userPrompt]
-            ],
-            "max_tokens": settings.completionLength.maxTokens,
-            "temperature": settings.temperature
-        ]
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let endTime = DispatchTime.now()
-        let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-        guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-            let errorText = String(data: data, encoding: .utf8) ?? "Unknown HTTP error"
-            throw NSError(domain: "AnthropicError", code: (response as? HTTPURLResponse)?.statusCode ?? 500, userInfo: [NSLocalizedDescriptionKey: errorText])
-        }
-
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let contents = json["content"] as? [[String: Any]],
-           let first = contents.first,
-           let text = first["text"] as? String {
-            let cleaned = PromptBuilder.cleanCompletionText(text, precedingText: context.precedingText, maxWords: context.maxWords)
-            return (cleaned, latencyMs)
-        }
-
-        return ("", latencyMs)
-    }
-
-    public func testConnection(settings: AppSettings) async throws -> (success: Bool, message: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        guard let url = URL(string: "https://api.anthropic.com/v1/messages") else {
-            return (false, "Invalid Anthropic URL", 0)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(settings.apiKey.trimmingCharacters(in: .whitespaces), forHTTPHeaderField: "x-api-key")
-        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        request.timeoutInterval = 4.0
-
-        let body: [String: Any] = [
-            "model": settings.modelName.isEmpty ? "claude-3-5-haiku-20241022" : settings.modelName,
-            "messages": [["role": "user", "content": "Hi"]],
-            "max_tokens": 5
-        ]
-
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let endTime = DispatchTime.now()
-            let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-            guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-                let errorText = String(data: data, encoding: .utf8) ?? "Status \((response as? HTTPURLResponse)?.statusCode ?? 0)"
-                return (false, "Anthropic API error: \(errorText)", latencyMs)
-            }
-
-            return (true, "Connected to Claude successfully! Latency: \(latencyMs)ms", latencyMs)
-        } catch {
-            return (false, "Failed to connect to Anthropic: \(error.localizedDescription)", 0)
-        }
-    }
-}
-
-// MARK: - Google Gemini Provider
-public struct GeminiProvider: ModelProvider {
-    public init() {}
-
-    public func complete(context: PromptContext, settings: AppSettings) async throws -> (text: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        let model = settings.modelName.isEmpty ? "gemini-2.0-flash" : settings.modelName
-        let key = settings.apiKey.trimmingCharacters(in: .whitespaces)
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(key)") else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 4.0
-
-        let systemPrompt = PromptBuilder.buildSystemPrompt(context: context)
-        let userPrompt = PromptBuilder.buildUserPrompt(context: context)
-
-        let body: [String: Any] = [
-            "systemInstruction": [
-                "parts": [["text": systemPrompt]]
-            ],
-            "contents": [
-                [
-                    "role": "user",
-                    "parts": [["text": userPrompt]]
-                ]
-            ],
-            "generationConfig": [
-                "temperature": settings.temperature,
-                "maxOutputTokens": settings.completionLength.maxTokens
-            ]
-        ]
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let endTime = DispatchTime.now()
-        let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-        guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-            let errorText = String(data: data, encoding: .utf8) ?? "Unknown HTTP error"
-            throw NSError(domain: "GeminiError", code: (response as? HTTPURLResponse)?.statusCode ?? 500, userInfo: [NSLocalizedDescriptionKey: errorText])
-        }
-
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let candidates = json["candidates"] as? [[String: Any]],
-           let firstCandidate = candidates.first,
-           let content = firstCandidate["content"] as? [String: Any],
-           let parts = content["parts"] as? [[String: Any]],
-           let firstPart = parts.first,
-           let text = firstPart["text"] as? String {
-            let cleaned = PromptBuilder.cleanCompletionText(text, precedingText: context.precedingText, maxWords: context.maxWords)
-            return (cleaned, latencyMs)
-        }
-
-        return ("", latencyMs)
-    }
-
-    public func testConnection(settings: AppSettings) async throws -> (success: Bool, message: String, latencyMs: Int) {
-        let startTime = DispatchTime.now()
-        let model = settings.modelName.isEmpty ? "gemini-2.0-flash" : settings.modelName
-        let key = settings.apiKey.trimmingCharacters(in: .whitespaces)
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(key)") else {
-            return (false, "Invalid Gemini URL", 0)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 4.0
-
-        let body: [String: Any] = [
-            "contents": [["role": "user", "parts": [["text": "Hi"]]]],
-            "generationConfig": ["maxOutputTokens": 5]
-        ]
-
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let endTime = DispatchTime.now()
-            let latencyMs = Int((endTime.uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000)
-
-            guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-                let errorText = String(data: data, encoding: .utf8) ?? "Status \((response as? HTTPURLResponse)?.statusCode ?? 0)"
-                return (false, "Gemini API error: \(errorText)", latencyMs)
-            }
-
-            return (true, "Connected to Gemini (\(model))! Latency: \(latencyMs)ms", latencyMs)
-        } catch {
-            return (false, "Failed to connect to Gemini: \(error.localizedDescription)", 0)
-        }
-    }
-}
-
 // MARK: - Smart Local Predictor Fallback
 public struct MockProvider: ModelProvider {
     public init() {}
 
     public func complete(context: PromptContext, settings: AppSettings) async throws -> (text: String, latencyMs: Int) {
         try Task.checkCancellation()
-        let text = OfflinePredictor().complete(context: context, tone: settings.effectiveTone(for: context.bundleIdentifier))
-        return (PromptBuilder.cleanCompletionText(text, precedingText: context.precedingText, maxWords: context.maxWords), 3)
+        let start = DispatchTime.now()
+        await PredictionOrigin.current?.usedPredictor()
+        let text = OfflinePredictor().complete(context: context, tone: settings.effectiveTone(for: context.bundleIdentifier),
+                                               settings: settings)
+        let cleaned = PromptBuilder.cleanCompletionText(text, precedingText: context.precedingText, maxWords: context.maxWords)
+        let result = PromptBuilder.finishAtWordLimit(cleaned, maxWords: context.maxWords) ?? cleaned
+        return (result, Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000))
     }
 
     public func testConnection(settings: AppSettings) async throws -> (success: Bool, message: String, latencyMs: Int) {

@@ -1,6 +1,10 @@
 import AppKit
 
 enum WritingShortcut {
+    static func requestsCompletion(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        keyCode == 49 && modifiers.intersection([.command, .control, .option, .shift]) == [.control, .shift]
+    }
+
     /// Control–Option–S. Return, including keypad Enter, is never a writing command.
     static func checksParagraph(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
         keyCode == 1 && modifiers.intersection([.command, .control, .option, .shift]) == [.control, .option]

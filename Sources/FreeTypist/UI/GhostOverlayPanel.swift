@@ -11,7 +11,11 @@ public final class GhostOverlayPanel: NSPanel {
     private var lastCaretRect: CGRect = .zero
     private var hasValidCaretPosition: Bool = false
     private var caretApplicationPID: pid_t?
-    public private(set) var detectedFontSize: CGFloat = 13.5
+    private var style = InlineTextStyle(pointSize: 13.5)
+    private let textMetrics = NSLayoutManager()
+    private var fieldRect: CGRect?
+    private var anchorToField = false
+    public var detectedFontSize: CGFloat { style.pointSize }
 
     public override var canBecomeKey: Bool { false }
     public override var canBecomeMain: Bool { false }
@@ -64,7 +68,18 @@ public final class GhostOverlayPanel: NSPanel {
     }
 
     public func updatePosition(caretScreenRect: CGRect, fontSize: CGFloat = 13.5) {
+        updatePosition(caretScreenRect: caretScreenRect, style: InlineTextStyle(pointSize: fontSize))
+    }
+
+    func updatePosition(_ caret: CaretInfo) {
+        updatePosition(caretScreenRect: caret.screenRect, style: caret.textStyle,
+                       field: caret.fieldRect, anchorToField: caret.anchorToField)
+    }
+
+    func updatePosition(caretScreenRect: CGRect, style: InlineTextStyle,
+                        field: CGRect? = nil, anchorToField: Bool = false) {
         guard caretScreenRect != .zero,
+              style.pointSize.isFinite, style.pointSize > 0,
               caretScreenRect.origin.x.isFinite,
               caretScreenRect.origin.y.isFinite,
               caretScreenRect.width.isFinite, caretScreenRect.width >= 0,
@@ -73,35 +88,59 @@ public final class GhostOverlayPanel: NSPanel {
             return
         }
 
-        lastCaretRect = caretScreenRect
+        lastCaretRect = style.clearingCursor(caretScreenRect)
+        self.style = style
+        self.fieldRect = field
+        self.anchorToField = anchorToField
         hasValidCaretPosition = true
         caretApplicationPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if fontSize.isFinite, detectedFontSize != fontSize {
-            detectedFontSize = fontSize
-            (contentView as? NSHostingView<GhostTextView>)?.rootView = GhostTextView(fontSize: fontSize)
-        }
         if !layoutAtCaret() { hideOverlay() }
     }
 
     private func layoutAtCaret() -> Bool {
-        guard hasValidCaretPosition else { return false }
-        contentView?.layoutSubtreeIfNeeded()
-        guard let size = contentView?.fittingSize, size.width > 1, size.height > 1 else { return false }
-
+        guard hasValidCaretPosition, let host = contentView as? NSHostingView<GhostTextView> else { return false }
         let engine = CompletionEngine.shared
-        let belowCaret = ReplacementFeedback.shared.message != nil
-            || engine.activeAutocorrect?.replacementRange != nil
-            || engine.paragraphSpellingSuggestion != nil
-        let pureInline = !AppSettings.shared.showShortcutBadges && !belowCaret
-            && engine.activeAutocorrect == nil && engine.activeEmojiCandidates.isEmpty
-
         let screen = NSScreen.screens.first { $0.frame.intersects(lastCaretRect) }
             ?? NSScreen.main
             ?? NSScreen.screens.first
+        var belowCaret = anchorToField || ReplacementFeedback.shared.message != nil
+            || engine.activeAutocorrect?.replacementRange != nil
+            || engine.paragraphSpellingSuggestion != nil || engine.hasTextAfterCaret
+        let settings = AppSettings.shared
+        let plainText = !settings.showShortcutBadges && engine.activeAutocorrect == nil
+            && engine.activeEmojiCandidates.isEmpty
 
-        if let frame = Self.placement(caret: lastCaretRect, contentSize: size,
-                                      visibleFrame: screen?.visibleFrame, pureInline: pureInline,
+        // Fit the whole completion before showing it. Never shift text back
+        // over the draft to make room, or accept words hidden beyond the field.
+        let screenEdge = (screen?.visibleFrame.maxX ?? .infinity) - 8
+        let available = min(fieldRect.map { $0.maxX - 4 } ?? .infinity, screenEdge) - lastCaretRect.maxX
+        if !belowCaret, plainText, let text = engine.currentSuggestion?.remainingText,
+           fieldRect != nil || available >= 16 {
+            let font = style.font(offset: settings.ghostFontSizeOffset)
+            let width = (style.inlineText(text) as NSString).size(withAttributes: [.font: font]).width.rounded(.up)
+            belowCaret = width > min(available, 680) || text.contains(where: \.isNewline)
+        }
+        if host.rootView.style != style || host.rootView.detached != belowCaret {
+            host.rootView = GhostTextView(style: style, detached: belowCaret)
+        }
+        host.layoutSubtreeIfNeeded()
+        let size = host.fittingSize
+        guard size.width > 1, size.height > 1 else { return false }
+        if !plainText, size.width + 2 > available { belowCaret = true }
+
+        if var frame = Self.placement(caret: lastCaretRect, contentSize: size,
+                                      visibleFrame: screen?.visibleFrame, pureInline: plainText && !belowCaret,
                                       belowCaret: belowCaret) {
+            // Native editors include the font's line spacing in the caret.
+            // SwiftUI Text may omit it, especially at large point sizes.
+            if plainText && !belowCaret, style.fontName != nil, !style.blockCursor {
+                let font = style.font(offset: 0)
+                let height = textMetrics.defaultLineHeight(for: font)
+                if abs(height - lastCaretRect.height) < 1.5 {
+                    let baseline = lastCaretRect.midY + height / 2 - textMetrics.defaultBaselineOffset(for: font)
+                    frame.origin.y = (baseline + host.firstBaselineOffsetFromTop - (size.height + frame.height) / 2).rounded()
+                }
+            }
             // Size and origin move together. A later content resize must not
             // preserve an old top edge and shift streamed text off its baseline.
             setFrame(frame, display: false)
@@ -116,7 +155,7 @@ public final class GhostOverlayPanel: NSPanel {
     static func placement(caret: CGRect, contentSize: CGSize, visibleFrame: CGRect?,
                           pureInline: Bool, belowCaret: Bool) -> CGRect? {
         var size = CGSize(width: min(max(contentSize.width, 16), 680),
-                          height: min(max(contentSize.height, 18), 80))
+                          height: max(contentSize.height, 18))
         var origin = CGPoint(x: caret.maxX + (pureInline ? 0 : 2),
                              y: belowCaret ? caret.minY - size.height - 6 : caret.midY - size.height / 2)
         if let visibleFrame {
@@ -130,6 +169,7 @@ public final class GhostOverlayPanel: NSPanel {
                 size.width = min(size.width, usable.width)
                 origin.x = min(max(origin.x, usable.minX), usable.maxX - size.width)
             }
+            if belowCaret && origin.y < usable.minY { origin.y = caret.maxY + 6 }
             origin.y = min(max(origin.y, usable.minY), usable.maxY - size.height)
         }
         return CGRect(origin: origin, size: size)

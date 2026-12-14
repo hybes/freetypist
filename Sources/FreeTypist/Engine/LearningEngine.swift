@@ -97,21 +97,33 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
     @Published public private(set) var vocabularyCounts: [String: Int] = [:]
     @Published public private(set) var totalLearnedTokens: Int = 0
 
+    @Published public private(set) var persistenceFailed = false
+
     // Fast in-memory N-gram map: lowercased 2..4 word prefix -> [continuation: score]
     private var ngramMap: [String: [String: Int]] = [:]
-    // Word completion prefix tree / sorted vocabulary
-    private var sortedVocabulary: [(word: String, count: Int)] = []
+    // Avoid re-tokenising up to 1,500 records on the keyboard thread for each suggestion.
+    private var sampleKeywords: [UUID: Set<String>] = [:]
+    private var vocabularyByStem: [String: Set<String>] = [:]
+    private var exclusionsObserver: AnyCancellable?
+    private let settings: AppSettings
+    private let writer = DispatchQueue(label: "com.freetypist.history", qos: .utility)
 
     private let lock = NSLock()
     private var saveWorkItem: DispatchWorkItem?
+    private var unreadableHistory = false
     private let maxHistoryRecords = 1500
 
     private let storageURL: URL
 
-    init(storageURL: URL? = nil) {
+    init(storageURL: URL? = nil, settings: AppSettings = .shared) {
+        self.settings = settings
         self.storageURL = storageURL ?? AppStorage.directory.appendingPathComponent("writing_history_v2.json")
         loadFromDisk()
-        rebuildIndices()
+        exclusionsObserver = settings.$appRules.map { rules in
+            Set(rules.filter { $0.isExcluded || $0.stopRecordingWriting }.map { $0.bundleIdentifier.lowercased() })
+        }.removeDuplicates().sink { [weak self] excluded in
+            self?.rebuildIndices(excluding: excluded)
+        }
     }
 
     // MARK: - Language Detection
@@ -124,6 +136,14 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - Recording & Constant Learning
+    private func mayRecord(in bundleId: String, windowTitle: String?) -> Bool {
+        settings.isEnabled && settings.recordWritingForPersonalization && !settings.playgroundOnly
+            && !bundleId.isEmpty && bundleId != "com.freetypist.playground"
+            && !settings.isAppExcluded(bundleIdentifier: bundleId)
+            && !settings.isAppRecordingExcluded(bundleIdentifier: bundleId)
+            && !SecretSanitizer.isPrivateWindow(windowTitle)
+    }
+
     public func recordAcceptedCompletion(
         precedingText: String,
         acceptedText: String,
@@ -132,52 +152,37 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         domain: String? = nil,
         windowTitle: String? = nil
     ) {
-        let settings = AppSettings.shared
-        guard settings.recordWritingForPersonalization else { return }
-        guard bundleId != "com.freetypist.playground" else { return }
-        if settings.isAppRecordingExcluded(bundleIdentifier: bundleId) { return }
-
-        let combined = precedingText + acceptedText
-        let (sanitizedPreceding, redacted1) = SecretSanitizer.sanitize(String(precedingText.suffix(400)))
-        let (sanitizedAccepted, redacted2) = SecretSanitizer.sanitize(acceptedText)
-        let redactedCount = redacted1.count + redacted2.count
-
-        let lang = Self.detectLanguage(for: combined)
-
+        guard let bundleId, mayRecord(in: bundleId, windowTitle: windowTitle),
+              !acceptedText.isEmpty else { return }
+        // Check across the cursor and before truncation. A token can straddle either boundary.
+        let preceding = String(precedingText.suffix(400))
+        guard !SecretSanitizer.containsSecrets(String(precedingText.suffix(4096)) + acceptedText) else { return }
+        let combined = preceding + acceptedText
         let record = WritingHistoryRecord(
-            appBundleIdentifier: bundleId ?? "com.freetypist.playground",
-            appName: appName,
-            domain: domain,
-            windowTitle: windowTitle,
-            textUpToCursor: sanitizedPreceding,
-            acceptedCompletion: sanitizedAccepted,
-            textLanguage: lang,
+            appBundleIdentifier: bundleId, appName: appName,
+            textUpToCursor: preceding, acceptedCompletion: acceptedText,
+            textLanguage: Self.detectLanguage(for: combined),
             wordCount: combined.split(whereSeparator: \.isWhitespace).count,
-            wasAcceptedCompletion: true,
-            redactedSecretsCount: redactedCount
+            wasAcceptedCompletion: true
         )
-
         lock.lock()
-        // Merge if user just accepted another word in the same field within 8 seconds
-        if let firstIdx = historyRecords.indices.first,
-           historyRecords[firstIdx].appBundleIdentifier == record.appBundleIdentifier,
-           Date().timeIntervalSince(historyRecords[firstIdx].updatedAt) < 8.0,
-           (historyRecords[firstIdx].textUpToCursor + (historyRecords[firstIdx].acceptedCompletion ?? "")) == sanitizedPreceding {
-            let prevAccepted = historyRecords[firstIdx].acceptedCompletion ?? ""
-            historyRecords[firstIdx].acceptedCompletion = prevAccepted + sanitizedAccepted
-            historyRecords[firstIdx].updatedAt = Date()
-            historyRecords[firstIdx].wordCount = combined.split(whereSeparator: \.isWhitespace).count
+        // Keep adjacent word accepts together, without retaining the window title or URL.
+        if var previous = historyRecords.first, previous.wasAcceptedCompletion,
+           previous.appBundleIdentifier == bundleId,
+           Date().timeIntervalSince(previous.updatedAt) < 8.0,
+           previous.textUpToCursor + (previous.acceptedCompletion ?? "") == preceding {
+            previous.acceptedCompletion = (previous.acceptedCompletion ?? "") + acceptedText
+            previous.updatedAt = Date()
+            previous.wordCount = record.wordCount
+            historyRecords[0] = previous
+            sampleKeywords[previous.id] = Self.keywords(combined)
         } else {
-            historyRecords.insert(record, at: 0)
-            if historyRecords.count > maxHistoryRecords {
-                historyRecords.removeLast(historyRecords.count - maxHistoryRecords)
-            }
+            insertRecord(record)
         }
         lock.unlock()
 
-        // Boost learned N-grams with 3x weight for explicitly accepted completions
-        learnFromText(sanitizedPreceding + sanitizedAccepted, appName: appName, weight: 3)
-        learnExplicitTransition(preceding: sanitizedPreceding, continuation: sanitizedAccepted, appName: appName, weight: 4)
+        learnFromText(combined, appName: appName, weight: 3)
+        learnExplicitTransition(preceding: preceding, continuation: acceptedText, appName: appName, weight: 4)
         scheduleSave()
     }
 
@@ -188,60 +193,46 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         domain: String? = nil,
         windowTitle: String? = nil
     ) {
-        let settings = AppSettings.shared
-        guard settings.recordWritingForPersonalization && settings.recordUnacceptedWriting else { return }
-        guard bundleId != "com.freetypist.playground" else { return }
-        if settings.isAppRecordingExcluded(bundleIdentifier: bundleId) { return }
-
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 24 else { return }
-        // Record when user finishes a sentence or clause
-        guard let lastChar = trimmed.last, [".", "!", "?", "\n"].contains(lastChar) else { return }
-
-        let (sanitized, redacted) = SecretSanitizer.sanitize(String(trimmed.suffix(400)))
-        let lang = Self.detectLanguage(for: sanitized)
+        guard settings.recordUnacceptedWriting, let bundleId,
+              mayRecord(in: bundleId, windowTitle: windowTitle) else { return }
+        let trimmed = String(text.suffix(4096)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last, ".!?".contains(last), trimmed.count >= 24,
+              !SecretSanitizer.containsSecrets(trimmed) else { return }
+        let sample = String(trimmed.suffix(400))
+        let record = WritingHistoryRecord(
+            appBundleIdentifier: bundleId, appName: appName, textUpToCursor: sample,
+            textLanguage: Self.detectLanguage(for: sample)
+        )
 
         lock.lock()
-        if let latest = historyRecords.first,
-           latest.appBundleIdentifier == (bundleId ?? "com.freetypist.app"),
-           sanitized == String((latest.textUpToCursor + (latest.acceptedCompletion ?? ""))
+        if let latest = historyRecords.first, latest.appBundleIdentifier == bundleId,
+           sample == String((latest.textUpToCursor + (latest.acceptedCompletion ?? ""))
                 .trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)) {
             lock.unlock()
             return
         }
-
-        let record = WritingHistoryRecord(
-            appBundleIdentifier: bundleId ?? "com.freetypist.app",
-            appName: appName,
-            domain: domain,
-            windowTitle: windowTitle,
-            textUpToCursor: sanitized,
-            acceptedCompletion: nil,
-            textLanguage: lang,
-            wordCount: sanitized.split(whereSeparator: \.isWhitespace).count,
-            wasAcceptedCompletion: false,
-            redactedSecretsCount: redacted.count
-        )
-        historyRecords.insert(record, at: 0)
-        if historyRecords.count > maxHistoryRecords {
-            historyRecords.removeLast(historyRecords.count - maxHistoryRecords)
-        }
+        insertRecord(record)
         lock.unlock()
-
-        learnFromText(sanitized, appName: appName, weight: 1)
+        learnFromText(sample, appName: appName, weight: 1)
         scheduleSave()
     }
 
+    // Called with the history lock held.
+    private func insertRecord(_ record: WritingHistoryRecord) {
+        historyRecords.insert(record, at: 0)
+        sampleKeywords[record.id] = Self.keywords(record.textUpToCursor + (record.acceptedCompletion ?? ""))
+        while historyRecords.count > maxHistoryRecords {
+            sampleKeywords.removeValue(forKey: historyRecords.removeLast().id)
+        }
+    }
+
     public func trainOnCustomCorpus(_ rawCorpus: String, appName: String = "Style Training") {
-        let sentences = rawCorpus
+        let sentences = SecretSanitizer.sanitize(rawCorpus).sanitized
             .components(separatedBy: CharacterSet(charactersIn: ".\n!?"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.count >= 12 }
 
-        for sentence in sentences {
-            let finalSentence = AppSettings.shared.sanitizeSecretsLocally
-                ? SecretSanitizer.sanitize(sentence).sanitized
-                : sentence
+        for finalSentence in sentences where !finalSentence.contains("[REDACTED]") {
             let lang = Self.detectLanguage(for: finalSentence)
             let record = WritingHistoryRecord(
                 appBundleIdentifier: "com.freetypist.training",
@@ -256,10 +247,7 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
                 redactedSecretsCount: 0
             )
             lock.lock()
-            historyRecords.insert(record, at: 0)
-            if historyRecords.count > maxHistoryRecords {
-                historyRecords.removeLast(historyRecords.count - maxHistoryRecords)
-            }
+            insertRecord(record)
             lock.unlock()
 
             learnFromText(finalSentence, appName: appName, weight: 4)
@@ -328,6 +316,8 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         for token in tokens {
             let cleanWord = token.trimmingCharacters(in: .punctuationCharacters)
             if cleanWord.count >= 4 {
+                let stem = String(cleanWord.lowercased().prefix(3))
+                vocabularyByStem[stem, default: []].insert(cleanWord)
                 vocabularyCounts[cleanWord, default: 0] += weight
             }
         }
@@ -351,15 +341,13 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
             }
         }
 
-        sortedVocabulary = vocabularyCounts
-            .map { ($0.key, $0.value) }
-            .sorted { $0.count > $1.count }
         lock.unlock()
     }
 
     // MARK: - Fast Querying for Predictions & Prompt Few-Shot RAG
     public func predictFromLearnedHistory(precedingText: String, strength: PersonalizationStrength) -> String? {
-        guard strength != .off else { return nil }
+        guard strength != .off, settings.personalizationStrength != .off,
+              lock.withLock({ !ngramMap.isEmpty || !vocabularyByStem.isEmpty }) else { return nil }
         let trimmed = precedingText.trimmingCharacters(in: .whitespacesAndNewlines)
         let words = trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).map(String.init)
         guard !words.isEmpty else { return nil }
@@ -396,19 +384,28 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
            let lastChar = precedingText.last, lastChar.isLetter,
            let currentStem = words.last, currentStem.count >= 3 {
             let lowerStem = currentStem.lowercased()
-            if let match = sortedVocabulary.first(where: {
-                $0.word.lowercased().hasPrefix(lowerStem) &&
-                $0.word.count > currentStem.count + 1 &&
-                $0.count >= minScore
-            }) {
-                return String(match.word.dropFirst(currentStem.count))
+            let matches = vocabularyByStem[String(lowerStem.prefix(3))]?.filter {
+                $0.lowercased().hasPrefix(lowerStem) && $0.count > currentStem.count + 1
+            }
+            if let match = matches?.max(by: { (vocabularyCounts[$0] ?? 0) < (vocabularyCounts[$1] ?? 0) }),
+               (vocabularyCounts[match] ?? 0) >= minScore {
+                return String(match.dropFirst(currentStem.count))
             }
         }
 
         return nil
     }
 
-    /// Retrieves contextual writing examples for prompt personalization (Cotypist PromptCoordinator style)
+    private static let commonWords: Set<String> = [
+        "thank", "thanks", "please", "should", "could", "would", "there", "their",
+        "about", "this", "that", "with", "have", "been", "will", "your", "just"
+    ]
+
+    private static func keywords(_ text: String) -> Set<String> {
+        Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }
+            .filter { $0.count >= 4 }.map(String.init)).subtracting(commonWords)
+    }
+
     public func relevantWritingSamples(
         for precedingText: String,
         appBundleId: String?,
@@ -416,53 +413,30 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         strength: PersonalizationStrength
     ) -> [String] {
         let limit = strength.maxFewShotExamples
-        guard limit > 0 else { return [] }
+        guard limit > 0, settings.personalizationStrength != .off,
+              settings.canUseWritingHistory(in: appBundleId) else { return [] }
+        let draft = String(precedingText.suffix(700)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryWords = Self.keywords(draft)
+        guard queryWords.count >= 2 else { return [] }
 
         lock.lock()
         let snapshot = historyRecords
+        let keywords = sampleKeywords
         lock.unlock()
 
-        let queryWords = Set(
-            precedingText.lowercased()
-                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .filter { $0.count >= 4 }
-                .map(String.init)
-        )
-
-        let scored: [(record: WritingHistoryRecord, score: Int)] = snapshot.compactMap { rec in
-            guard rec.appBundleIdentifier != "com.freetypist.playground" else { return nil }
+        let scored: [(text: String, score: Int)] = snapshot.compactMap { rec in
+            guard let words = keywords[rec.id] else { return nil }
+            let matches = queryWords.intersection(words).count
+            guard matches >= 2 else { return nil }
             let full = (rec.textUpToCursor + (rec.acceptedCompletion ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard full.count >= 20,
-                  !full.hasPrefix(precedingText.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  !precedingText.contains(full) else { return nil }
-            var score = 0
-            if let bid = appBundleId, rec.appBundleIdentifier == bid {
-                score += 5
-            }
-            if let dom = domain, !dom.isEmpty, rec.domain == dom {
-                score += 6
-            }
-            if rec.wasAcceptedCompletion {
-                score += 3
-            }
-            let recWords = Set(
-                full.lowercased()
-                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                    .filter { $0.count >= 4 }
-                    .map(String.init)
-            )
-            let sharedWords = queryWords.intersection(recWords)
-                .subtracting(["thank", "thanks", "please", "should", "could", "would", "there", "their",
-                              "about", "this", "that", "with", "have", "been", "will", "your", "just"])
-            guard sharedWords.count >= 2 else { return nil }
-            score += sharedWords.count * 2
-            return (rec, score)
+            guard full.count >= 20, !full.hasPrefix(draft), !draft.contains(full) else { return nil }
+            var score = matches * 2
+            if rec.appBundleIdentifier == appBundleId { score += 5 }
+            if let domain, !domain.isEmpty, rec.domain == domain { score += 6 }
+            if rec.wasAcceptedCompletion { score += 3 }
+            return (full, score)
         }
-
-        return scored
-            .sorted { $0.score > $1.score }
-            .prefix(limit)
-            .map { ($0.record.textUpToCursor + ($0.record.acceptedCompletion ?? "")).trimmingCharacters(in: .whitespacesAndNewlines) }
+        return scored.sorted { $0.score > $1.score }.prefix(limit).map(\.text)
     }
 
     // MARK: - Management & Filtering
@@ -486,7 +460,7 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         lock.unlock()
         rebuildIndices()
         CompletionLRUCache.shared.clear()
-        scheduleSave()
+        saveImmediately()
     }
 
     public func deleteRecords(forAppBundleId bundleId: String) {
@@ -495,7 +469,7 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         lock.unlock()
         rebuildIndices()
         CompletionLRUCache.shared.clear()
-        scheduleSave()
+        saveImmediately()
     }
 
     public func importMigratedRecords(_ records: [WritingHistoryRecord]) -> (recordsAdded: Int, phrasesLearned: Int, vocabAdded: Int) {
@@ -508,28 +482,30 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
             record.appBundleIdentifier + "|" + (record.textUpToCursor + (record.acceptedCompletion ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         var existingTexts = Set(historyRecords.map(recordKey))
-        var addedCount = 0
         var newlyAdded: [WritingHistoryRecord] = []
 
         for source in records {
-            guard !AppSettings.shared.isAppRecordingExcluded(bundleIdentifier: source.appBundleIdentifier) else { continue }
+            guard !settings.isAppRecordingExcluded(bundleIdentifier: source.appBundleIdentifier),
+                  Self.canIndex(source) else { continue }
             var rec = source
-            let before = SecretSanitizer.sanitize(rec.textUpToCursor)
-            let accepted = rec.acceptedCompletion.map { SecretSanitizer.sanitize($0) }
-            rec.textUpToCursor = before.sanitized
-            rec.acceptedCompletion = accepted?.sanitized
-            rec.redactedSecretsCount += before.redactedTypes.count + (accepted?.redactedTypes.count ?? 0)
+            rec.windowTitle = nil
+            rec.domain = nil
             let key = recordKey(rec)
             guard rec.textUpToCursor.count >= 8, !existingTexts.contains(key) else { continue }
             existingTexts.insert(key)
             historyRecords.append(rec)
             newlyAdded.append(rec)
-            addedCount += 1
         }
 
         historyRecords.sort { $0.updatedAt > $1.updatedAt }
         if historyRecords.count > maxHistoryRecords {
             historyRecords = Array(historyRecords.prefix(maxHistoryRecords))
+        }
+        let retainedIDs = Set(historyRecords.map(\.id))
+        newlyAdded.removeAll { !retainedIDs.contains($0.id) }
+        sampleKeywords = sampleKeywords.filter { retainedIDs.contains($0.key) }
+        for rec in newlyAdded {
+            sampleKeywords[rec.id] = Self.keywords(rec.textUpToCursor + (rec.acceptedCompletion ?? ""))
         }
         lock.unlock()
 
@@ -549,40 +525,51 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
             }
         }
 
-        saveToDisk()
+        saveImmediately()
         let phrasesDelta = max(0, learnedPhrases.count - initialPhraseCount)
         let vocabDelta = max(0, vocabularyCounts.count - initialVocabCount)
-        return (addedCount, phrasesDelta, vocabDelta)
+        return (newlyAdded.count, phrasesDelta, vocabDelta)
     }
 
     public func eraseAllHistory() {
         lock.lock()
+        unreadableHistory = false
         historyRecords.removeAll()
         learnedPhrases.removeAll()
         vocabularyCounts.removeAll()
         ngramMap.removeAll()
-        sortedVocabulary.removeAll()
+        vocabularyByStem.removeAll()
+        sampleKeywords.removeAll()
         totalLearnedTokens = 0
         lock.unlock()
-        saveWorkItem?.cancel()
-        saveWorkItem = nil
         CompletionLRUCache.shared.clear()
-        saveToDisk()
+        saveImmediately()
     }
 
     // MARK: - Persistence
-    private func rebuildIndices() {
+    private static func canIndex(_ record: WritingHistoryRecord) -> Bool {
+        record.appBundleIdentifier != "com.freetypist.playground"
+            && !SecretSanitizer.isPrivateWindow(record.windowTitle)
+            && !SecretSanitizer.containsSecrets(record.textUpToCursor + (record.acceptedCompletion ?? ""))
+    }
+
+    private func rebuildIndices(excluding excluded: Set<String>? = nil) {
         lock.lock()
         ngramMap.removeAll()
         learnedPhrases.removeAll()
-        sortedVocabulary.removeAll()
+        vocabularyByStem.removeAll()
+        sampleKeywords.removeAll()
         vocabularyCounts.removeAll()
         totalLearnedTokens = 0
         let snapshot = historyRecords
         lock.unlock()
 
-        for rec in snapshot.reversed() where rec.appBundleIdentifier != "com.freetypist.playground" {
+        for rec in snapshot.reversed() {
+            let skip = excluded?.contains(rec.appBundleIdentifier.lowercased())
+                ?? settings.isAppRecordingExcluded(bundleIdentifier: rec.appBundleIdentifier)
+            guard !skip, Self.canIndex(rec) else { continue }
             let full = rec.textUpToCursor + (rec.acceptedCompletion ?? "")
+            lock.withLock { sampleKeywords[rec.id] = Self.keywords(full) }
             learnFromText(full, appName: rec.appName, weight: rec.wasAcceptedCompletion ? 2 : 1)
             if let accepted = rec.acceptedCompletion, !accepted.isEmpty {
                 learnExplicitTransition(preceding: rec.textUpToCursor, continuation: accepted, appName: rec.appName, weight: 3)
@@ -593,24 +580,46 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
     private func scheduleSave() {
         saveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.saveToDisk()
+            guard let self else { return }
+            let success = self.saveToDisk()
+            DispatchQueue.main.async { [weak self] in
+                // A synchronous save may already have superseded this result.
+                guard let self, self.saveWorkItem != nil else { return }
+                self.persistenceFailed = !success
+            }
         }
         saveWorkItem = item
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5, execute: item)
+        writer.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
 
-    private func saveToDisk() {
-        lock.lock()
-        let snapshot = historyRecords
-        lock.unlock()
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: storageURL, options: .atomic)
+    func flushPendingWrites() {
+        if saveWorkItem != nil { saveImmediately() }
+    }
+
+    // A deletion must wait for any earlier write and reach disk before a relaunch.
+    private func saveImmediately() {
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        persistenceFailed = !writer.sync { saveToDisk() }
+    }
+
+    private func saveToDisk() -> Bool {
+        guard let snapshot = lock.withLock({ unreadableHistory ? nil : historyRecords }) else { return false }
+        do {
+            try AppStorage.writePrivateJSON(snapshot, to: storageURL)
+            return true
+        } catch {
+            return false
         }
     }
 
     private func loadFromDisk() {
+        guard FileManager.default.fileExists(atPath: storageURL.path) else { return }
         guard let data = try? Data(contentsOf: storageURL),
               let decoded = try? JSONDecoder().decode([WritingHistoryRecord].self, from: data) else {
+            // Never replace a damaged or newer-format history with a new, empty one.
+            unreadableHistory = true
+            persistenceFailed = true
             return
         }
         self.historyRecords = decoded

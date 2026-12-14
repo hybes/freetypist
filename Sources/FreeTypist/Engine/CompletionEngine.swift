@@ -18,6 +18,8 @@ public final class CompletionEngine: ObservableObject {
     @Published public var lastError: String?
 
     private var activeTask: Task<Void, Never>?
+    // The provider streams cumulative text relative to the original draft.
+    private var typedDuringPrediction = ""
     private var lastRequestedText: String = ""
     private var lastAppName: String = "App"
     private var lastBundleId: String?
@@ -31,6 +33,9 @@ public final class CompletionEngine: ObservableObject {
     private var requestID = UUID()
     private var lastFollowingText = ""
     private var lastSelectedText = ""
+    var hasTextAfterCaret: Bool {
+        lastFollowingText.first.map { !$0.isNewline } ?? false
+    }
     private var settingsObserver: AnyCancellable?
     private var modelObserver: AnyCancellable?
     private var spellingWordsObserver: AnyCancellable?
@@ -88,205 +93,72 @@ public final class CompletionEngine: ObservableObject {
         domain: String? = nil,
         windowTitle: String? = nil,
         caretMoved: Bool = false,
-        force: Bool = false
+        force: Bool = false,
+        inputTime: ContinuousClock.Instant = .now
     ) {
-        guard settings.isEnabled else {
+        guard settings.isEnabled, !settings.isAppExcluded(bundleIdentifier: bundleId),
+              !SecretSanitizer.isPrivateWindow(windowTitle) else {
             dismiss()
             return
         }
 
-        if settings.isAppExcluded(bundleIdentifier: bundleId) {
-            dismiss()
-            return
-        }
-
-        if !force, !caretMoved, selectedText == lastSelectedText, precedingText == lastRequestedText,
-           followingText == lastFollowingText, bundleId == lastBundleId, windowTitle == lastWindowTitle,
-           activeTask != nil || currentSuggestion != nil {
-            return
-        }
-
-        let previousSuggestion = currentSuggestion
-        let previousText = lastRequestedText
-        let revisitingText = caretMoved || (
-            precedingText + selectedText + followingText == lastRequestedText + lastSelectedText + lastFollowingText
-            && (precedingText != lastRequestedText || selectedText != lastSelectedText)
-        )
         let sameEnvironment = lastBundleId == bundleId && lastWindowTitle == windowTitle
-            && lastFollowingText == followingText
-        dismiss()
-        lastLatencyMs = 0
-        self.lastAppName = appName
-        self.lastBundleId = bundleId
-        self.lastDomain = domain
-        self.lastWindowTitle = windowTitle
-        self.lastFollowingText = followingText
-        self.lastSelectedText = selectedText
-        self.lastRequestedText = precedingText
+            && lastDomain == domain && lastAppName == appName && lastFollowingText == followingText
+        if sameEnvironment, !force, !caretMoved, selectedText == lastSelectedText,
+           precedingText == lastRequestedText, activeTask != nil || currentSuggestion != nil {
+            return
+        }
 
         let fullText = precedingText + selectedText + followingText
+        let revisitingText = caretMoved || (
+            (precedingText != lastRequestedText || selectedText != lastSelectedText)
+            && fullText.utf8.count == lastRequestedText.utf8.count + lastSelectedText.utf8.count + lastFollowingText.utf8.count
+            && fullText == lastRequestedText + lastSelectedText + lastFollowingText
+        )
+        let canContinue = sameEnvironment && !force && !revisitingText && selectedText.isEmpty
+            && lastSelectedText.isEmpty && precedingText.last?.isNewline != true
+        let advance = canContinue ? matchingPrediction(for: precedingText) : nil
+        if advance == nil { dismiss() }
+        if !activeWordAlternatives.isEmpty { activeWordAlternatives = [] }
+        if lastLatencyMs != 0 { lastLatencyMs = 0 }
+        lastAppName = appName
+        lastBundleId = bundleId
+        lastDomain = domain
+        lastWindowTitle = windowTitle
+        lastFollowingText = followingText
+        lastSelectedText = selectedText
+        lastRequestedText = precedingText
+
         if force || fullText.isEmpty {
             dismissedSuggestions.removeAll(where: isCurrentEnvironment)
         } else if dismissedSuggestions.contains(where: {
             isCurrentEnvironment($0) && $0.text == fullText
                 && $0.selection == NSRange(location: precedingText.utf16.count, length: selectedText.utf16.count)
         }) {
+            dismiss()
             return
         }
 
-        let appDisablesAutocorrect = settings.rule(for: bundleId)?.disableAutocorrect ?? false
-        if revisitingText || !selectedText.isEmpty || followingText.first?.isLetter == true {
-            if settings.showSuggestedTypoFixes && !appDisablesAutocorrect {
-                let snapshot = TextInputSnapshot(identity: 0, text: precedingText + selectedText + followingText,
-                    selection: NSRange(location: precedingText.utf16.count, length: selectedText.utf16.count))
-                if let edit = SentenceSpellingCorrector.wordCorrection(in: snapshot,
-                    ignoredWords: settings.rememberedSpellings,
-                    feedback: settings.activeSpellingFeedback,
-                    ignoredRanges: dismissedSpellingRanges(in: fullText, singleWordOnly: true)) {
-                    let word = (snapshot.text as NSString).substring(with: edit.range)
-                    activeAutocorrect = AutocorrectSuggestion(misspelledWord: word, correctedWord: edit.insertion,
-                        replacementLength: word.count, replacementRange: edit.range)
-                    currentSuggestion = CompletionItem(fullText: edit.insertion, providerName: "Autocorrect",
-                                                       replacementLength: word.count)
-                    stats.recordShown(latencyMs: 0)
-                    return
-                }
-            }
-            if !selectedText.isEmpty { onTextSelectionChanged(selectedText: selectedText) }
-            // Clicking in existing text must not extend or correct a fragment of a valid word.
-            if !force || !selectedText.isEmpty || followingText.first?.isLetter == true { return }
-        }
-
-        // 0. Check Slash Commands & Dynamic Snippets (/date, /time, /clip1, /sig, /lgtm...)
-        if settings.enableSlashCommands {
-            let clips = DeepContextCollector.shared.clipboardHistory.map(\.text)
-            if let slashMatch = SmartWritingFeatures.matchSlashCommand(
-                in: precedingText,
-                customCommands: settings.slashCommands,
-                recentClips: clips
-            ) {
-                activeTask?.cancel()
-                self.activeAutocorrect = nil
-                self.activeEmojiCandidates = []
-                self.activeSlashCommand = slashMatch
-                self.currentSuggestion = CompletionItem(
-                    fullText: slashMatch.expansion,
-                    providerName: "Slash (\(slashMatch.trigger))",
-                    latencyMs: 0,
-                    replacementLength: slashMatch.replacementLength
-                )
-                self.lastRequestedText = precedingText
-                stats.recordShown(latencyMs: 0)
-                return
-            } else {
-                self.activeSlashCommand = nil
-                if self.currentSuggestion?.providerName.hasPrefix("Slash") == true {
-                    self.currentSuggestion = nil
-                }
-            }
-        } else {
-            self.activeSlashCommand = nil
-        }
-
-        // 1. Check Emoji Shortcodes & Emoticons
-        let emojis = SmartWritingFeatures.matchEmoji(
-            in: precedingText,
-            enableShortcodes: settings.enableEmojiSuggestions,
-            enableEmoticons: settings.suggestEmojiFromEmoticons,
-            skinTone: settings.preferredEmojiSkinTone,
-            includeNeutralSkinTone: settings.includeNeutralEmojiVariant
-        )
-        self.activeEmojiCandidates = emojis
-        if let topEmoji = emojis.first {
-            activeTask?.cancel()
-            self.activeAutocorrect = nil
-            self.currentSuggestion = CompletionItem(
-                fullText: topEmoji.emoji,
-                providerName: "Emoji (\(topEmoji.shortcode))",
-                latencyMs: 1,
-                replacementLength: topEmoji.replacementLength
-            )
-            self.lastRequestedText = precedingText
-            stats.recordShown(latencyMs: 1)
-            return
-        } else if self.currentSuggestion?.providerName.hasPrefix("Emoji") == true {
-            self.currentSuggestion = nil
-        }
-
-        if let abbreviation = SmartWritingFeatures.matchAbbreviation(in: precedingText, dictionary: settings.personalDictionary) {
-            currentSuggestion = CompletionItem(fullText: abbreviation.expansion, providerName: "Abbreviation",
-                                               replacementLength: abbreviation.replacementLength)
-            stats.recordShown(latencyMs: 0)
-            return
-        }
-
-        // Spelling is local and does not wait for the AI completion debounce.
-        let trimmed = precedingText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sentenceEnded = trimmed.last.map { ".!?".contains($0) } ?? false
-        let atWordBoundary = precedingText.last.map { $0.isWhitespace || ".!?,;:".contains($0) } ?? false
-        let inlineCorrection = !appDisablesAutocorrect
-            && (settings.hideCompletionsOnSuspectedTypo || settings.showSuggestedTypoFixes)
-            ? SmartWritingFeatures.detectAutocorrect(in: precedingText, ignoredWords: settings.rememberedSpellings,
-                feedback: settings.activeSpellingFeedback) : nil
-        // Earlier mistakes must not monopolise every pause while the user writes
-        // the rest of the sentence. Offer the batch at sentence end, or alongside
-        // a correction to the word just typed.
-        let paragraph = atWordBoundary && (sentenceEnded || inlineCorrection != nil)
-            && settings.showSuggestedTypoFixes && !appDisablesAutocorrect
-            ? paragraphCorrection(in: TextInputSnapshot(identity: 0,
-                text: precedingText + followingText, selection: NSRange(location: precedingText.utf16.count, length: 0)))
-            : nil
-        if let paragraph, paragraph.count > 1 {
-            offerParagraphSpelling(paragraph)
-            return
-        }
-
-        // 2. Check Inline Autocorrect
-        if !appDisablesAutocorrect && (settings.hideCompletionsOnSuspectedTypo || settings.showSuggestedTypoFixes) {
-            if let typoFix = inlineCorrection,
-               !isDismissedInlineCorrection(typoFix, precedingText: precedingText, fullText: fullText) {
-                activeTask?.cancel()
-                if settings.showSuggestedTypoFixes {
-                    self.activeAutocorrect = typoFix
-                    self.currentSuggestion = CompletionItem(
-                        fullText: typoFix.correctedWord,
-                        providerName: "Autocorrect",
-                        latencyMs: 1,
-                        replacementLength: typoFix.replacementLength
-                    )
-                    self.lastRequestedText = precedingText
-                    stats.recordShown(latencyMs: 1)
-                } else {
-                    // Hold back completions when typo is suspected
-                    dismiss()
-                }
-                return
-            } else {
-                self.activeAutocorrect = nil
-                if self.currentSuggestion?.providerName == "Autocorrect" {
-                    self.currentSuggestion = nil
-                }
-            }
-        } else {
-            self.activeAutocorrect = nil
-            if self.currentSuggestion?.providerName == "Autocorrect" {
-                self.currentSuggestion = nil
-            }
-        }
-
-        if let paragraph {
-            offerParagraphSpelling(paragraph)
+        let lastCharacter = precedingText.last(where: { !$0.isWhitespace })
+        if offerLocalEdit(precedingText: precedingText, followingText: followingText,
+                          selectedText: selectedText, fullText: fullText, bundleId: bundleId,
+                          revisitingText: revisitingText, force: force, lastCharacter: lastCharacter) {
+            // A spelling fix or snippet always takes priority, even if the word
+            // the writer typed happened to match an in-flight prediction.
+            if advance != nil { cancelPrediction() }
             return
         }
 
         // Battery and mid-line settings control predictions, not spelling fixes.
         if SystemResourceMonitor.shared.isOnBatteryPower && settings.batteryOnlyOnDemand && !force {
+            dismiss()
             return
         }
         let hasSameLineFollowingText = !followingText.prefix(while: { !$0.isNewline })
             .trimmingCharacters(in: .whitespaces).isEmpty
         if hasSameLineFollowingText && !force,
            !settings.enableMidLineCompletions || settings.rule(for: bundleId)?.disableMidLineCompletions == true {
+            dismiss()
             return
         }
 
@@ -302,101 +174,106 @@ public final class CompletionEngine: ObservableObject {
             }
             return
         }
-        if !force, trimmed.isEmpty || precedingText.count < settings.minTriggerCharacters {
+        let minimum = max(0, settings.minTriggerCharacters)
+        if !force, lastCharacter == nil || precedingText.prefix(minimum).count < minimum {
             dismiss()
             return
         }
 
-        // 3. Optimization: If current suggestion starts with what user just typed, advance it inline in 0ms
-        if sameEnvironment, let current = previousSuggestion, current.replacementLength == 0, !force {
-            if !previousText.isEmpty && precedingText.hasPrefix(previousText) {
-                let typedSuffix = String(precedingText.dropFirst(previousText.count))
-                if current.remainingText.hasPrefix(typedSuffix) {
-                    let newRemaining = String(current.remainingText.dropFirst(typedSuffix.count))
-                    if !newRemaining.isEmpty {
-                        self.currentSuggestion = CompletionItem(
-                            fullText: newRemaining,
-                            providerName: current.providerName,
-                            latencyMs: 0,
-                            replacementLength: 0
-                        )
-                        self.lastRequestedText = precedingText
-                        return
-                    }
-                    // The writer typed the whole suggestion themselves. Request
-                    // its continuation instead of stopping until another key.
-                }
-            }
+        if let advance {
+            if isGenerating { typedDuringPrediction += advance.typed }
+            currentSuggestion = advance.suggestion
+            return
         }
-
-        // Cancel existing pending query
-        activeTask?.cancel()
-        lastRequestedText = precedingText
 
         let debounceDelay = Self.predictionDelayMs(configured: settings.debounceMs,
                                                   force: force)
-        let provider = providerOverride ?? ModelProviderFactory.provider(for: settings.activeProvider)
+        let route = settings.provider(for: bundleId)
+        let provider = providerOverride ?? ModelProviderFactory.provider(for: route)
         let tone = settings.effectiveTone(for: bundleId)
         let customInstructions = settings.effectiveCustomInstructions(for: bundleId)
 
         let id = requestID
         activeTask = Task { [weak self] in
-            guard let self = self else { return }
-
             if debounceDelay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(debounceDelay) * 1_000_000)
+                // The host app's edit and Accessibility read are part of the
+                // requested typing pause, not an additional delay afterwards.
+                do { try await Task.sleep(until: inputTime + .milliseconds(debounceDelay), clock: .continuous) }
+                catch { return }
             }
 
-            guard !Task.isCancelled, self.requestID == id else { return }
+            guard let self, !Task.isCancelled, self.requestID == id else { return }
+            defer {
+                if self.requestID == id { self.activeTask = nil }
+            }
 
-            let ragSamples = learning.relevantWritingSamples(
-                for: precedingText,
-                appBundleId: bundleId,
-                domain: domain,
-                strength: settings.personalizationStrength
-            )
-            let isPlayground = bundleId == "com.freetypist.playground"
-            let clipSnippet = PromptBuilder.readSafeClipboardSnippet(enabled: !isPlayground && settings.useClipboardContext)
-            let deepSummary = isPlayground ? "" : DeepContextCollector.shared.buildSynthesizedContextSummary(
-                currentAppName: appName,
-                currentBundleId: bundleId,
-                activeFieldText: precedingText
-            )
+            let origin = PredictionOrigin(provider: route)
+            let started = DispatchTime.now()
+            let context: PromptContext
+            if route == .tailscale {
+                // Keep private context out of the provider altogether. It checks the
+                // full draft for secrets before extracting the end of the current line.
+                context = PromptContext(precedingText: precedingText, bundleIdentifier: bundleId,
+                                        maxWords: settings.completionLength.maxWords)
+            } else {
+                let ragSamples = learning.relevantWritingSamples(
+                    for: precedingText,
+                    appBundleId: bundleId,
+                    domain: domain,
+                    strength: settings.personalizationStrength
+                )
+                let isPlayground = bundleId == "com.freetypist.playground"
+                let clipSnippet = isPlayground ? nil : DeepContextCollector.shared.clipboardSnippets(for: bundleId).first
+                let deepSummary = isPlayground ? "" : DeepContextCollector.shared.buildSynthesizedContextSummary(
+                    currentAppName: appName,
+                    currentBundleId: bundleId,
+                    activeFieldText: precedingText,
+                    windowTitle: windowTitle
+                )
 
-            let context = PromptContext(
-                precedingText: precedingText,
-                followingText: followingText,
-                appName: appName,
-                bundleIdentifier: bundleId,
-                domain: domain,
-                windowTitle: settings.useWindowEnvironmentContext ? windowTitle : nil,
-                clipboardSnippet: clipSnippet,
-                deepContextSummary: deepSummary,
-                personaDescription: customInstructions,
-                toneInstruction: tone == .custom ? settings.customToneInstructions : tone.promptInstruction,
-                dictionary: settings.personalDictionary,
-                learnedSamples: ragSamples,
-                maxWords: settings.completionLength.maxWords
-            )
+                context = PromptContext(
+                    precedingText: precedingText,
+                    followingText: followingText,
+                    appName: appName,
+                    bundleIdentifier: bundleId,
+                    domain: domain,
+                    windowTitle: settings.useWindowEnvironmentContext ? windowTitle : nil,
+                    clipboardSnippet: clipSnippet,
+                    deepContextSummary: deepSummary,
+                    personaDescription: customInstructions,
+                    toneInstruction: tone == .custom ? settings.customToneInstructions : tone.promptInstruction,
+                    dictionary: settings.personalDictionary,
+                    learnedSamples: ragSamples,
+                    maxWords: settings.completionLength.maxWords,
+                    isAutomatic: !force
+                )
+            }
 
             learning.recordPassiveTyping(text: precedingText, appName: appName, bundleId: bundleId,
                                          domain: domain, windowTitle: windowTitle)
 
-            self.isGenerating = true
             self.lastError = nil
+            if !force, let suffix = OfflinePredictor.matchingDraftSuffix(precedingText) {
+                origin.usedPredictor()
+                offerPrediction(suffix, origin: origin, started: started, request: id)
+                return
+            }
+            self.isGenerating = true
 
             do {
-                let (completionText, latency) = try await provider.complete(context: context, settings: self.settings) {
-                    [weak self] partial, latency in
-                    await self?.offerPrediction(partial, latency: latency, request: id)
+                let (completionText, _) = try await PredictionOrigin.$current.withValue(origin) {
+                    try await provider.complete(context: context, settings: self.settings) {
+                        [weak self] partial, _ in
+                        await self?.offerPrediction(partial, origin: origin, started: started, request: id)
+                    }
                 }
 
                 guard !Task.isCancelled, self.requestID == id else { return }
                 self.isGenerating = false
-                offerPrediction(completionText, latency: latency, request: id)
-                if settings.enableWordAlternatives, let currentSuggestion {
+                offerPrediction(completionText, origin: origin, started: started, request: id)
+                if bundleId == "com.freetypist.playground", settings.enableWordAlternatives, let currentSuggestion {
                     activeWordAlternatives = SmartWritingFeatures.generateWordAlternatives(
-                        primarySuggestion: currentSuggestion.remainingText, precedingText: precedingText, tone: tone)
+                        primarySuggestion: currentSuggestion.remainingText, precedingText: lastRequestedText, tone: tone)
                 } else {
                     activeWordAlternatives = []
                 }
@@ -410,6 +287,118 @@ public final class CompletionEngine: ObservableObject {
         }
     }
 
+    private func matchingPrediction(for text: String) -> (typed: String, suggestion: CompletionItem)? {
+        guard let currentSuggestion, currentSuggestion.replacementLength == 0,
+              !lastRequestedText.isEmpty, text.hasPrefix(lastRequestedText) else { return nil }
+        let typed = String(text.dropFirst(lastRequestedText.count))
+        let suggestion = currentSuggestion.remainingText
+        guard !typed.isEmpty, suggestion.hasPrefix(typed) else { return nil }
+        let remaining = String(suggestion.dropFirst(typed.count))
+        // Typing the entire suggestion starts a fresh prediction.
+        guard remaining.contains(where: { !$0.isWhitespace }) else { return nil }
+        return (typed, CompletionItem(fullText: remaining, providerName: currentSuggestion.providerName))
+    }
+
+    /// Returns true when a local edit, a selection or a spelling rule precludes prediction.
+    private func offerLocalEdit(precedingText: String, followingText: String, selectedText: String,
+                                fullText: String, bundleId: String?, revisitingText: Bool,
+                                force: Bool, lastCharacter: Character?) -> Bool {
+        let appDisablesAutocorrect = settings.rule(for: bundleId)?.disableAutocorrect ?? false
+        if revisitingText || !selectedText.isEmpty || followingText.first?.isLetter == true {
+            if settings.showSuggestedTypoFixes && !appDisablesAutocorrect {
+                let snapshot = TextInputSnapshot(identity: 0, text: fullText,
+                    selection: NSRange(location: precedingText.utf16.count, length: selectedText.utf16.count))
+                if let edit = SentenceSpellingCorrector.wordCorrection(in: snapshot,
+                    ignoredWords: settings.rememberedSpellings,
+                    feedback: settings.activeSpellingFeedback,
+                    ignoredRanges: dismissedSpellingRanges(in: fullText, singleWordOnly: true)) {
+                    let word = (snapshot.text as NSString).substring(with: edit.range)
+                    activeAutocorrect = AutocorrectSuggestion(misspelledWord: word, correctedWord: edit.insertion,
+                        replacementLength: word.count, replacementRange: edit.range)
+                    currentSuggestion = CompletionItem(fullText: edit.insertion, providerName: "Autocorrect",
+                                                       replacementLength: word.count)
+                    stats.recordShown(latencyMs: 0)
+                    return true
+                }
+            }
+            if !selectedText.isEmpty { onTextSelectionChanged(selectedText: selectedText) }
+            // Clicking in existing text must not extend or correct a fragment of a valid word.
+            if !force || !selectedText.isEmpty || followingText.first?.isLetter == true { return true }
+        }
+
+        if settings.enableSlashCommands,
+           let match = SmartWritingFeatures.matchSlashCommand(in: precedingText,
+               customCommands: settings.slashCommands,
+               recentClips: DeepContextCollector.shared.clipboardSnippets(for: bundleId)) {
+            activeSlashCommand = match
+            currentSuggestion = CompletionItem(fullText: match.expansion, providerName: "Slash (\(match.trigger))",
+                                               replacementLength: match.replacementLength)
+            stats.recordShown(latencyMs: 0)
+            return true
+        }
+
+        let emojis = SmartWritingFeatures.matchEmoji(
+            in: precedingText,
+            enableShortcodes: settings.enableEmojiSuggestions,
+            enableEmoticons: settings.suggestEmojiFromEmoticons,
+            skinTone: settings.preferredEmojiSkinTone,
+            includeNeutralSkinTone: settings.includeNeutralEmojiVariant
+        )
+        if let topEmoji = emojis.first {
+            activeEmojiCandidates = emojis
+            currentSuggestion = CompletionItem(fullText: topEmoji.emoji,
+                providerName: "Emoji (\(topEmoji.shortcode))", latencyMs: 1, replacementLength: topEmoji.replacementLength)
+            stats.recordShown(latencyMs: 1)
+            return true
+        }
+
+        if let abbreviation = SmartWritingFeatures.matchAbbreviation(in: precedingText, dictionary: settings.personalDictionary) {
+            currentSuggestion = CompletionItem(fullText: abbreviation.expansion, providerName: "Abbreviation",
+                                               replacementLength: abbreviation.replacementLength)
+            stats.recordShown(latencyMs: 0)
+            return true
+        }
+
+        // Spelling is local and does not wait for the AI completion debounce.
+        let sentenceEnded = lastCharacter.map { ".!?".contains($0) } ?? false
+        let atWordBoundary = precedingText.last.map { $0.isWhitespace || ".!?,;:".contains($0) } ?? false
+        let inlineCorrection = !appDisablesAutocorrect
+            && (settings.hideCompletionsOnSuspectedTypo || settings.showSuggestedTypoFixes)
+            ? SmartWritingFeatures.detectAutocorrect(in: precedingText, ignoredWords: settings.rememberedSpellings,
+                feedback: settings.activeSpellingFeedback) : nil
+        // Earlier mistakes must not monopolise every pause while the user writes
+        // the rest of the sentence. Offer the batch at sentence end, or alongside
+        // a correction to the word just typed.
+        let paragraph = atWordBoundary && (sentenceEnded || inlineCorrection != nil)
+            && settings.showSuggestedTypoFixes && !appDisablesAutocorrect
+            ? paragraphCorrection(in: TextInputSnapshot(identity: 0,
+                text: precedingText + followingText, selection: NSRange(location: precedingText.utf16.count, length: 0)))
+            : nil
+        if let paragraph, paragraph.count > 1 {
+            offerParagraphSpelling(paragraph)
+            return true
+        }
+
+        if let typoFix = inlineCorrection,
+           !isDismissedInlineCorrection(typoFix, precedingText: precedingText, fullText: fullText) {
+            if settings.showSuggestedTypoFixes {
+                activeAutocorrect = typoFix
+                currentSuggestion = CompletionItem(fullText: typoFix.correctedWord, providerName: "Autocorrect",
+                    latencyMs: 1, replacementLength: typoFix.replacementLength)
+                stats.recordShown(latencyMs: 1)
+            } else {
+                currentSuggestion = nil
+            }
+            return true
+        }
+
+        if let paragraph {
+            offerParagraphSpelling(paragraph)
+            return true
+        }
+        return false
+    }
+
     static func predictionDelayMs(configured: Int, force: Bool) -> Int {
         if force { return 0 }
         // The same pause applies with or without a space. Keep the user's
@@ -417,23 +406,55 @@ public final class CompletionEngine: ObservableObject {
         return max(0, configured)
     }
 
-    private func offerPrediction(_ text: String, latency: Int, request: UUID) {
+    private func offerPrediction(_ text: String, origin: PredictionOrigin, started: DispatchTime, request: UUID) {
         guard requestID == request, !Task.isCancelled else { return }
-        let cleaned = text.trimmingCharacters(in: .newlines)
+        let offered = Self.beforeExistingText(text.trimmingCharacters(in: .newlines), following: lastFollowingText)
+        guard offered.hasPrefix(typedDuringPrediction) else {
+            // A provider can revise its output. Never append a revision that
+            // disagrees with text the writer has already entered.
+            currentSuggestion = nil
+            return
+        }
+        let cleaned = String(offered.dropFirst(typedDuringPrediction.count))
         guard !cleaned.trimmingCharacters(in: .whitespaces).isEmpty else {
             currentSuggestion = nil
             return
         }
         let firstOffer = currentSuggestion == nil
-        guard currentSuggestion?.remainingText != cleaned else { return }
-        let source = settings.activeProvider == .localEmbedded && latency <= 3
-            ? "Instant Predictor / Local Cache" : settings.activeProvider.rawValue
+        let source = origin.provider.rawValue
+        guard currentSuggestion?.remainingText != cleaned || currentSuggestion?.providerName != source else { return }
         if firstOffer {
-            lastLatencyMs = latency
-            stats.recordShown(latencyMs: latency, fromCache: latency <= 3)
+            lastLatencyMs = Int((DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000)
+            stats.recordShown(latencyMs: lastLatencyMs, fromCache: origin.cached)
         }
         currentSuggestion = CompletionItem(fullText: cleaned, providerName: source,
                                           latencyMs: lastLatencyMs, replacementLength: 0)
+    }
+
+    // In a mid-line edit, the rest of the line is already in the document.
+    // Apply this to streamed words too, before Tab can accept a duplicate.
+    static func beforeExistingText(_ suggestion: String, following: String) -> String {
+        guard let next = following.first, !next.isNewline else { return suggestion }
+        let after = following.prefix(160).prefix(while: { !$0.isNewline })
+        let existing = after.split(whereSeparator: \.isWhitespace)
+        guard let first = existing.first else { return suggestion }
+        var result = suggestion[...]
+        let offered = suggestion.split(whereSeparator: \.isWhitespace)
+        for index in offered.indices {
+            let count = min(existing.count, offered.count - index)
+            if (count > 1 || index == offered.count - 1),
+               offered[index...].prefix(count).elementsEqual(existing.prefix(count), by: {
+                   $0.caseInsensitiveCompare($1) == .orderedSame
+               }) {
+                result = suggestion[..<offered[index].startIndex]
+                break
+            }
+        }
+        if next.isWhitespace || next.isPunctuation {
+            while result.last?.isWhitespace == true { result.removeLast() }
+        }
+        if next.isPunctuation, result.last == first.first { result.removeLast() }
+        return String(result)
     }
 
     struct PreparedAcceptance {
@@ -476,11 +497,7 @@ public final class CompletionEngine: ObservableObject {
             } else { value = (current.remainingText, current.replacementLength) }
         } else { return nil }
         guard !value.0.isEmpty else { return nil }
-        activeTask?.cancel()
-        activeTask = nil
-        isGenerating = false
-        // Invalidate any inference response already on its way back.
-        requestID = UUID()
+        cancelPrediction()
         return PreparedAcceptance(requestID: requestID, text: value.0, deleteCount: value.1,
                                   checksParagraph: paragraphSpellingSuggestion != nil,
                                   replacementRange: activeAutocorrect?.replacementRange, nextWord: wordOnly,
@@ -508,7 +525,9 @@ public final class CompletionEngine: ObservableObject {
         if let paragraph = paragraphSpellingSuggestion {
             stats.recordAccepted(text: paragraph.wordEdits.map(\.insertion).joined(separator: " "),
                                  appName: lastAppName, source: "Paragraph spelling")
-            settings.recordSpellingFeedback(paragraph.spellingPairs, accepted: true)
+            if !settings.isAppRecordingExcluded(bundleIdentifier: lastBundleId) {
+                settings.recordSpellingFeedback(paragraph.spellingPairs, accepted: true)
+            }
             dismiss()
             return (paragraph.trailingInsertion, paragraph.trailingLength, nil)
         }
@@ -526,7 +545,9 @@ public final class CompletionEngine: ObservableObject {
 
         if let typo = activeAutocorrect {
             stats.recordAccepted(text: typo.correctedWord, appName: lastAppName, source: "Autocorrect & Emoji")
-            settings.recordSpellingFeedback([(typo.misspelledWord, typo.correctedWord)], accepted: true)
+            if !settings.isAppRecordingExcluded(bundleIdentifier: lastBundleId) {
+                settings.recordSpellingFeedback([(typo.misspelledWord, typo.correctedWord)], accepted: true)
+            }
             dismiss()
             return (typo.correctedWord, typo.replacementLength, typo.replacementRange)
         }
@@ -554,10 +575,7 @@ public final class CompletionEngine: ObservableObject {
 
     public func acceptNextWord() -> String? {
         guard canAccept, let current = currentSuggestion, current.replacementLength == 0 else { return nil }
-        activeTask?.cancel()
-        activeTask = nil
-        requestID = UUID()
-        isGenerating = false
+        cancelPrediction()
         let suggestion = current
         guard let parts = nextWordParts(current) else {
             dismiss()
@@ -683,7 +701,7 @@ public final class CompletionEngine: ObservableObject {
             domain: lastDomain, windowTitle: lastWindowTitle, spellingRanges: ranges, singleWord: word != nil)
         // Only a single, explicit choice is evidence about a spelling. A batch
         // dismissal can mean "not now" and must not train on all its words.
-        if let word, let correction {
+        if let word, let correction, !settings.isAppRecordingExcluded(bundleIdentifier: lastBundleId) {
             settings.recordSpellingFeedback([(word, correction)], accepted: false)
         }
         dismiss()
@@ -703,18 +721,29 @@ public final class CompletionEngine: ObservableObject {
         return true
     }
 
-    public func dismiss() {
+    /// A new key invalidates pending work immediately. A visible stream can
+    /// still be advanced once the host app confirms what was actually typed.
+    func cancelPendingPrediction() {
+        if activeTask != nil, currentSuggestion == nil { cancelPrediction() }
+    }
+
+    private func cancelPrediction() {
         requestID = UUID()
-        lastError = nil
+        typedDuringPrediction = ""
         activeTask?.cancel()
         activeTask = nil
-        currentSuggestion = nil
-        activeAutocorrect = nil
-        paragraphSpellingSuggestion = nil
-        activeEmojiCandidates = []
-        activeWordAlternatives = []
-        activeSynonyms = []
-        activeSlashCommand = nil
-        isGenerating = false
+        if isGenerating { isGenerating = false }
+    }
+
+    public func dismiss() {
+        cancelPrediction()
+        if lastError != nil { lastError = nil }
+        if currentSuggestion != nil { currentSuggestion = nil }
+        if activeAutocorrect != nil { activeAutocorrect = nil }
+        if paragraphSpellingSuggestion != nil { paragraphSpellingSuggestion = nil }
+        if !activeEmojiCandidates.isEmpty { activeEmojiCandidates = [] }
+        if !activeWordAlternatives.isEmpty { activeWordAlternatives = [] }
+        if !activeSynonyms.isEmpty { activeSynonyms = [] }
+        if activeSlashCommand != nil { activeSlashCommand = nil }
     }
 }

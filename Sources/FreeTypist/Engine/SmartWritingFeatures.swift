@@ -345,15 +345,16 @@ public struct SmartWritingFeatures: Sendable {
         guard !precedingText.isEmpty else { return nil }
 
         // Keep punctuation and spacing when accepting a correction after finishing a word.
-        let suffixSpace = String(precedingText.reversed().prefix { " .,!?;:)]}".contains($0) }.reversed())
+        let suffixSpace = String(precedingText.suffix(5).reversed().prefix { " .,!?;:)]}".contains($0) }.reversed())
         guard suffixSpace.count <= 4, !suffixSpace.hasSuffix("  ") else { return nil }
-        let trimmed = String(precedingText.dropLast(suffixSpace.count))
+        let trimmed = precedingText.dropLast(suffixSpace.count)
         let hasTrailingSingleSpace = !suffixSpace.isEmpty
 
-        guard trimmed.last?.isWhitespace != true else { return nil }
-        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
-        guard let lastWordSub = tokens.last else { return nil }
-        let word = String(lastWordSub)
+        // Walk back from the caret. Splitting the whole document into tokens
+        // on every key is particularly expensive in long notes.
+        guard let last = lastToken(in: trimmed), last.endIndex == trimmed.endIndex,
+              last.prefix(49).count <= 48 else { return nil }
+        let word = String(last)
 
         // Ignore slash commands, shortcodes, URLs, or non-letter words
         guard word.count >= 2, word.allSatisfy(\.isLetter) else { return nil }
@@ -362,28 +363,30 @@ public struct SmartWritingFeatures: Sendable {
         let repLen = word.count + suffixSpace.count
 
         // 0. Check accidental repeated consecutive word (e.g. "the the ", "to to ", "is is ")
-        if tokens.count >= 2 {
-            let prevWord = String(tokens[tokens.count - 2]).lowercased()
-            if prevWord == lower && ["the", "to", "a", "an", "is", "in", "on", "of", "for", "and", "we", "it", "be", "can", "will", "just"].contains(lower) {
-                let bothLen = trimmed.distance(from: tokens[tokens.count - 2].startIndex, to: trimmed.endIndex) + suffixSpace.count
-                return AutocorrectSuggestion(
-                    misspelledWord: "\(tokens[tokens.count - 2]) \(word)",
-                    correctedWord: String(tokens[tokens.count - 2]) + suffixSpace,
-                    replacementLength: bothLen
-                )
-            }
+        if ["the", "to", "a", "an", "is", "in", "on", "of", "for", "and", "we", "it", "be", "can", "will", "just"].contains(lower),
+           let previous = lastToken(in: trimmed[..<last.startIndex]), previous.lowercased() == lower,
+           !trimmed[previous.endIndex..<last.startIndex].contains(where: \.isNewline) {
+            let bothLen = trimmed.distance(from: previous.startIndex, to: trimmed.endIndex) + suffixSpace.count
+            return AutocorrectSuggestion(
+                misspelledWord: "\(previous) \(word)",
+                correctedWord: String(previous) + suffixSpace,
+                replacementLength: bothLen
+            )
         }
 
         // "im" may still become "important". Repair missing apostrophes only
         // once the word is finished, and never change a valid word's meaning.
         if !hasTrailingSingleSpace,
            word.count < 3 || fastCommonTypos[lower]?.contains("'") == true { return nil }
-        let wordRange = NSRange(location: trimmed.utf16.count - word.utf16.count, length: word.utf16.count)
+        // The spellchecker uses up to 240 UTF-16 units of preceding context.
+        let context = String(precedingText.suffix(240 + repLen))
+        let wordRange = NSRange(location: context.utf16.count - word.utf16.count - suffixSpace.utf16.count,
+                                length: word.utf16.count)
         guard let fixed = completedWordCorrection(word, ignoredWords: ignoredWords,
-                                                  context: precedingText, wordRange: wordRange) else { return nil }
+                                                  context: context, wordRange: wordRange) else { return nil }
         if !hasTrailingSingleSpace, fastCommonTypos[lower] == nil {
             // Do not mistake a short unfinished word or identifier for a typo.
-            let clearLongTypo = word.count >= 8 && !hasTechnicalContext(precedingText)
+            let clearLongTypo = word.count >= 8 && !hasTechnicalContext(context)
                 && editDistance(lower, fixed.lowercased()) == 1
                 && (NSSpellChecker.shared.completions(forPartialWordRange: NSRange(location: 0, length: word.utf16.count),
                     in: word, language: "en_GB", inSpellDocumentWithTag: 0) ?? []).isEmpty
@@ -628,50 +631,41 @@ public struct SmartWritingFeatures: Sendable {
         let cleanPrimary = primarySuggestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPrimary.isEmpty else { return [] }
 
-        let leadingSpace = primarySuggestion.hasPrefix(" ") ? " " : ""
+        // Alternatives are shown in the Playground. Never surface learned drafts there.
         var candidates: [String] = []
-
-        if let learned = LearningEngine.shared.predictFromLearnedHistory(precedingText: precedingText, strength: .strong) {
-            let trimmedLearned = learned.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedLearned.lowercased() != cleanPrimary.lowercased() {
-                candidates.append(leadingSpace + trimmedLearned)
+        var previous = precedingText.suffix(48).split(whereSeparator: \.isWhitespace).last?.lowercased() ?? ""
+        for token in primarySuggestion.split(whereSeparator: \.isWhitespace) {
+            let word = token.trimmingCharacters(in: .punctuationCharacters)
+            let key = word.lowercased()
+            let followsDeterminer = ["your", "my", "our", "their", "his", "her", "the", "some"].contains(previous)
+            previous = key
+            guard let synonyms = builtInThesaurus[key], let range = token.range(of: word) else { continue }
+            let alternatives = key == "help" && followsDeterminer ? ["support", "assistance"] : synonyms
+            for alternative in alternatives.prefix(2) {
+                let replacement = preserveCase(original: word, replacement: alternative)
+                let text = primarySuggestion.replacingCharacters(in: range, with: replacement)
+                if text != primarySuggestion && !candidates.contains(text) { candidates.append(text) }
             }
-        }
-
-        let primaryWords = cleanPrimary.split(whereSeparator: \.isWhitespace).map(String.init)
-        for (wordIdx, rawWord) in primaryWords.enumerated() {
-            let cleanWord = rawWord.trimmingCharacters(in: .punctuationCharacters).lowercased()
-            if let syns = builtInThesaurus[cleanWord] {
-                for syn in syns.prefix(2) {
-                    var mutated = primaryWords
-                    mutated[wordIdx] = preserveCase(original: rawWord, replacement: syn)
-                    let built = leadingSpace + mutated.joined(separator: " ")
-                    if !candidates.contains(built) && built.trimmingCharacters(in: .whitespaces).lowercased() != cleanPrimary.lowercased() {
-                        candidates.append(built)
-                    }
-                }
-            }
-        }
-
-        if primaryWords.count >= 4 {
-            let shorter = leadingSpace + primaryWords.prefix(3).joined(separator: " ") + "."
-            if !candidates.contains(shorter) {
-                candidates.append(shorter)
-            }
+            if candidates.count >= 3 { break }
         }
         return candidates.prefix(3).enumerated().map { idx, text in
             WordAlternativeItem(index: idx + 1, text: text, label: "Alt \(idx + 1)")
         }
     }
 
+    private static func lastToken(in text: Substring) -> Substring? {
+        guard let end = text.lastIndex(where: { !$0.isWhitespace }) else { return nil }
+        let start = text[..<end].lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? text.startIndex
+        return text[start...end]
+    }
+
     public static func matchAbbreviation(in text: String, dictionary: [String: String])
         -> (expansion: String, replacementLength: Int)? {
-        let trailingSpace = String(text.reversed().prefix(while: { $0.isWhitespace }).reversed())
-        let trimmed = text.dropLast(trailingSpace.count)
-        guard let token = trimmed.split(whereSeparator: \.isWhitespace).last,
-              let match = dictionary.sorted(by: { $0.key < $1.key }).first(where: {
-                  $0.key.caseInsensitiveCompare(String(token)) == .orderedSame
-              }), !match.value.isEmpty else { return nil }
+        guard !dictionary.isEmpty, let token = lastToken(in: text[...]) else { return nil }
+        let key = String(token)
+        guard let match = dictionary.lazy.filter({ $0.key.caseInsensitiveCompare(key) == .orderedSame })
+            .min(by: { $0.key < $1.key }), !match.value.isEmpty else { return nil }
+        let trailingSpace = text[token.endIndex...]
         return (match.value + trailingSpace, token.count + trailingSpace.count)
     }
 

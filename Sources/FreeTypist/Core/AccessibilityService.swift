@@ -4,10 +4,12 @@ import Foundation
 
 public struct CaretInfo: Sendable {
     public let elementHash: UInt
-    public let hasReadableText: Bool
     public let screenRect: CGRect
     public let hasValidCaretRect: Bool
-    public let estimatedFontSize: CGFloat
+    public var estimatedFontSize: CGFloat { textStyle.pointSize }
+    let textStyle: InlineTextStyle
+    let fieldRect: CGRect?
+    let anchorToField: Bool
     public let precedingText: String
     public let followingText: String
     public let selectedText: String
@@ -117,59 +119,53 @@ public final class AccessibilityService: @unchecked Sendable {
             }
         }
 
+        guard !SecretSanitizer.isPrivateWindow(windowTitle) else { return nil }
         let domain = Self.inferDomain(fromWindowTitle: windowTitle, bundleId: bundleId)
 
         // 1. Get entire text value
         var valueObj: AnyObject?
         _ = AXUIElementCopyAttributeValue(axElement, kAXValueAttribute as CFString, &valueObj)
-        let readableText = (valueObj as? String) ?? (valueObj as? NSAttributedString)?.string
-        let fullText = readableText ?? ""
+        guard let fullText = (valueObj as? String) ?? (valueObj as? NSAttributedString)?.string else { return nil }
 
-        // 2. Get selected text range (or cursor location)
+        // Acceptance requires this same readable range. Never guess that the
+        // cursor is at the end or send text from an inconsistent AX snapshot.
         var rangeObj: AnyObject?
-        let rangeResult = AXUIElementCopyAttributeValue(axElement, kAXSelectedTextRangeAttribute as CFString, &rangeObj)
-
-        var selectedRange = CFRange(location: 0, length: 0)
-        if rangeResult == .success, let rObj = rangeObj, CFGetTypeID(rObj) == AXValueGetTypeID() {
-            let rangeVal = rObj as! AXValue
-            AXValueGetValue(rangeVal, .cfRange, &selectedRange)
-        } else {
-            selectedRange = CFRange(location: (fullText as NSString).length, length: 0)
-        }
-
-        guard ["AXTextField", "AXTextArea", "AXComboBox"].contains(roleObj as? String ?? "") || rangeResult == .success else { return nil }
+        var selectedRange = CFRange()
+        guard AXUIElementCopyAttributeValue(axElement, kAXSelectedTextRangeAttribute as CFString, &rangeObj) == .success,
+              let rangeObj, CFGetTypeID(rangeObj) == AXValueGetTypeID(),
+              AXValueGetValue(rangeObj as! AXValue, .cfRange, &selectedRange),
+              TextEditingContext.isValidRange(NSRange(location: selectedRange.location, length: selectedRange.length),
+                                              in: fullText) else { return nil }
         let nsText = fullText as NSString
-        let loc = max(0, min(selectedRange.location, nsText.length))
-        let selLen = max(0, min(selectedRange.length, nsText.length - loc))
+        let loc = selectedRange.location
+        let selLen = selectedRange.length
         let precedingText = nsText.substring(to: loc)
         let selectedText = selLen > 0 ? nsText.substring(with: NSRange(location: loc, length: selLen)) : ""
         let followingText = nsText.substring(from: loc + selLen)
 
-        // 3. Multi-Strategy Inline Caret Rect Resolution (Cotypist SingleCompletionOverlay + TextMirror)
-        let (axCaretRect, isValidCaret) = resolveCaretAXRect(
-            axElement: axElement,
-            nsText: nsText,
-            precedingText: precedingText,
-            loc: loc
-        )
-
-        var convertedRect: CGRect = .zero
-        var estimatedFontSize: CGFloat = 13.5
-
-        if isValidCaret {
-            // AX screen coordinates have (0,0) at the top-left of the primary screen.
-            // Cocoa NSWindow coordinates have (0,0) at the bottom-left of the primary screen.
-            let primaryScreenTop = NSScreen.screens.first?.frame.maxY ?? 1080
-            estimatedFontSize = min(max(round(axCaretRect.height * 0.76), 12), 20)
-            convertedRect = Self.cocoaCaretRect(from: axCaretRect, primaryScreenTop: primaryScreenTop)
-        }
+        let field = fieldBounds(axElement)
+        var glyphWidth: CGFloat?
+        let measured = resolveCaretAXRect(axElement: axElement, nsText: nsText, loc: loc,
+                                          glyphWidth: &glyphWidth)
+        // A small field is a safe anchor for a separate popover. An estimated
+        // column in a scrolled or wrapped document is not a reliable caret.
+        let anchor = measured ?? field.flatMap { Self.fieldAnchor($0) }
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let convertedRect = anchor.map { Self.cocoaCaretRect(from: $0, primaryScreenTop: primaryTop) } ?? .zero
+        let isVisible = anchor != nil && NSScreen.screens.contains { $0.frame.intersects(convertedRect) }
+        let attributes = isVisible && measured != nil
+            ? typingAttributes(axElement, text: nsText, location: loc, attributedValue: valueObj as? NSAttributedString)
+            : [:]
+        let style = InlineTextStyle(attributes: attributes, lineHeight: measured?.height ?? 18,
+                                    bundleIdentifier: bundleId, glyphWidth: glyphWidth)
 
         return CaretInfo(
             elementHash: CFHash(axElement),
-            hasReadableText: readableText != nil,
             screenRect: convertedRect,
-            hasValidCaretRect: isValidCaret && NSScreen.screens.contains { $0.frame.intersects(convertedRect) },
-            estimatedFontSize: estimatedFontSize,
+            hasValidCaretRect: isVisible,
+            textStyle: style,
+            fieldRect: field.map { Self.cocoaCaretRect(from: $0, primaryScreenTop: primaryTop) },
+            anchorToField: measured == nil,
             precedingText: precedingText,
             followingText: followingText,
             selectedText: selectedText,
@@ -183,13 +179,15 @@ public final class AccessibilityService: @unchecked Sendable {
     private func resolveCaretAXRect(
         axElement: AXUIElement,
         nsText: NSString,
-        precedingText: String,
-        loc: Int
-    ) -> (rect: CGRect, valid: Bool) {
+        loc: Int,
+        glyphWidth: inout CGFloat?
+    ) -> CGRect? {
         if let rect = Self.caretBounds(in: nsText, location: loc, boundsForRange: { range in
-            queryBoundsForRange(axElement: axElement, location: range.location, length: range.length)
+            let rect = queryBoundsForRange(axElement: axElement, location: range.location, length: range.length)
+            if range.length == 1 { glyphWidth = rect?.width }
+            return rect
         }) {
-            return (rect, true)
+            return rect
         }
 
         // Strategy C: WebKit / Chromium / Electron AXSelectedTextMarkerRange -> AXBoundsForTextMarkerRange
@@ -208,48 +206,48 @@ public final class AccessibilityService: @unchecked Sendable {
                 var rect = CGRect.zero
                 AXValueGetValue(bObj as! AXValue, .cgRect, &rect)
                 if Self.isPlausibleAXRect(rect) {
-                    return (CGRect(x: rect.origin.x + rect.width, y: rect.origin.y, width: 1, height: max(rect.height, 16)), true)
+                    return CGRect(x: rect.maxX, y: rect.minY, width: 1, height: rect.height)
                 }
             }
         }
 
-        // Strategy D: Cotypist TextMirror estimation inside the focused element's AXPosition & AXSize frame
-        var posObj: AnyObject?
-        var sizeObj: AnyObject?
-        AXUIElementCopyAttributeValue(axElement, kAXPositionAttribute as CFString, &posObj)
-        AXUIElementCopyAttributeValue(axElement, kAXSizeAttribute as CFString, &sizeObj)
+        return nil
+    }
 
-        var pos = CGPoint.zero
+    private func typingAttributes(_ element: AXUIElement, text: NSString, location: Int,
+                                  attributedValue: NSAttributedString?) -> [NSAttributedString.Key: Any] {
+        guard text.length > 0 else { return [:] }
+        let glyph = text.rangeOfComposedCharacterSequence(at: max(0, location - 1))
+        if let attributedValue, attributedValue.length == text.length {
+            return attributedValue.attributes(at: glyph.location, effectiveRange: nil)
+        }
+        var range = CFRange(location: glyph.location, length: glyph.length)
+        var value: CFTypeRef?
+        guard let parameter = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(element, kAXAttributedStringForRangeParameterizedAttribute as CFString,
+                                                          parameter, &value) == .success,
+              let attributed = value as? NSAttributedString, attributed.length > 0 else { return [:] }
+        return attributed.attributes(at: 0, effectiveRange: nil)
+    }
+
+    private func fieldBounds(_ element: AXUIElement) -> CGRect? {
+        var values: CFArray?
+        let keys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        var position = CGPoint.zero
         var size = CGSize.zero
-        if let pObj = posObj, CFGetTypeID(pObj) == AXValueGetTypeID() {
-            AXValueGetValue(pObj as! AXValue, .cgPoint, &pos)
-        }
-        if let sObj = sizeObj, CFGetTypeID(sObj) == AXValueGetTypeID() {
-            AXValueGetValue(sObj as! AXValue, .cgSize, &size)
-        }
+        guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &values) == .success,
+              let pair = values as? [AnyObject], pair.count == 2,
+              pair.allSatisfy({ CFGetTypeID($0) == AXValueGetTypeID() }),
+              AXValueGetValue(pair[0] as! AXValue, .cgPoint, &position),
+              AXValueGetValue(pair[1] as! AXValue, .cgSize, &size),
+              position.x.isFinite, position.y.isFinite, size.width.isFinite, size.height.isFinite,
+              size.width > 24, size.height > 12 else { return nil }
+        return CGRect(origin: position, size: size)
+    }
 
-        if pos.x.isFinite && pos.y.isFinite && size.width > 24 && size.height > 12 {
-            // Estimate character column and line inside the input field
-            let lines = precedingText.components(separatedBy: .newlines)
-            let currentLine = lines.last ?? ""
-            let font = NSFont.systemFont(ofSize: 13.5)
-            let rawLineWidth = (currentLine as NSString).size(withAttributes: [.font: font]).width
-            let usableWidth = max(60, size.width - 20)
-            let wrappedLines = max(0, Int(floor(rawLineWidth / usableWidth)))
-            let totalLineIndex = max(0, lines.count - 1) + wrappedLines
-            let xOffsetInLine = rawLineWidth.truncatingRemainder(dividingBy: usableWidth)
-
-            let estimatedX = min(pos.x + 8 + xOffsetInLine, pos.x + size.width - 16)
-            let lineHeight: CGFloat = 18
-            let estimatedY = min(pos.y + 6 + (CGFloat(totalLineIndex) * lineHeight), pos.y + size.height - lineHeight)
-            let mirrorRect = CGRect(x: estimatedX, y: estimatedY, width: 1, height: lineHeight)
-            if Self.isPlausibleAXRect(mirrorRect) {
-                return (mirrorRect, true)
-            }
-        }
-
-        // Never fall back to (0,0) or mouseLocation!
-        return (.zero, false)
+    static func fieldAnchor(_ field: CGRect) -> CGRect? {
+        guard field.height <= 64 else { return nil }
+        return CGRect(x: field.minX + 6, y: field.minY, width: 1, height: field.height)
     }
 
     /// NSTextView can report a zero-length AX range one line above its real

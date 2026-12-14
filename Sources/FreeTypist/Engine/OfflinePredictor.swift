@@ -6,6 +6,26 @@ import Foundation
 public struct OfflinePredictor: Sendable {
     public init() {}
 
+    /// Copy the spelling of a distinctive word the writer has already used
+    /// in this draft. Never choose between competing endings or read history.
+    static func matchingDraftSuffix(_ preceding: String) -> String? {
+        guard preceding.last?.isLetter == true else { return nil }
+        let draft = preceding.suffix(700)
+        let words = draft.split(whereSeparator: \.isWhitespace)
+        guard let stem = words.last, words.count > 1, (4...32).contains(stem.count),
+              stem.allSatisfy(\.isLetter),
+              stem.count >= 6 || stem.contains(where: \.isUppercase) else { return nil }
+        var match: String?
+        for token in words.dropLast() {
+            let word = token.trimmingCharacters(in: .punctuationCharacters)
+            guard word.hasPrefix(stem), word.allSatisfy(\.isLetter) else { continue }
+            guard (stem.count + 2...40).contains(word.count), match == nil || match == word else { return nil }
+            match = word
+        }
+        guard let match, !SecretSanitizer.containsSecrets(String(draft)) else { return nil }
+        return String(match.dropFirst(stem.count))
+    }
+
     public static func isLikelyPartialWordContinuation(stem: String, continuation: String) -> Bool {
         let lowerStem = stem.lowercased()
         let firstContWord = String(continuation.split(whereSeparator: \.isWhitespace).first ?? "").trimmingCharacters(in: .punctuationCharacters).lowercased()
@@ -22,7 +42,7 @@ public struct OfflinePredictor: Sendable {
         return range.location == NSNotFound
     }
 
-    public func complete(context: PromptContext, tone: TonePreset) -> String {
+    public func complete(context: PromptContext, tone: TonePreset, settings: AppSettings = .shared) -> String {
         let preceding = context.precedingText
         let trimmed = preceding.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -36,9 +56,10 @@ public struct OfflinePredictor: Sendable {
         }
 
         // 2. Constant Learning Engine (Personalization Booster N-grams & Vocabulary from user's own history)
-        if let learned = LearningEngine.shared.predictFromLearnedHistory(
+        if settings.canUseWritingHistory(in: context.bundleIdentifier),
+           let learned = LearningEngine.shared.predictFromLearnedHistory(
             precedingText: preceding,
-            strength: AppSettings.shared.personalizationStrength
+            strength: settings.personalizationStrength
         ) {
             return learned
         }

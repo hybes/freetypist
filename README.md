@@ -1,32 +1,46 @@
 # FreeTypist
 
-**FreeTypist** is a fast, 100% local macOS predictive typing, inline autocorrect, and ghost-text autocomplete application powered by on-device Apple Metal inference.
+FreeTypist is a native macOS menu bar app. It suggests the next few words at the cursor, fixes spelling and expands snippets. Suggestions run on this Mac by default. You can also choose a trusted computer running Ollama on your Tailscale network.
 
----
+Try the **Playground** without granting Accessibility access. For other apps, FreeTypist needs a readable text field and Accessibility permission. Use **App Rules** to exclude an app, keep it local or leave Tab to the app.
 
-## Features
+| Key | Action |
+| --- | --- |
+| Tab | Accept the suggestion or correction |
+| Option–Tab or backtick | Accept the next word |
+| Escape | Dismiss the suggestion |
+| Control–Shift–Space | Request a suggestion immediately |
+| Control–Option–S | Check the current paragraph for spelling mistakes |
 
-- **System-Wide Inline Ghost Text & Autocorrect**:
-  - Real-time inline completions, typo corrections, contraction fixes (`dont` → `don't`, `im` → `I'm`), and `:shortcode` emoji expansions directly at your cursor across macOS apps.
-- **100% On-Device Metal Inference**:
-  - Runs Qwen 3.5 0.8B, 2B and 4B GGUF models on Apple Silicon Metal GPU, with an instant offline predictor fallback. Older Qwen 2.5 and Llama 3.2 downloads remain available for compatibility.
-- **Constant Local Learning & Personalization**:
-  - Continuously learns your vocabulary, phrases, and writing style per app.
-  - Includes a 1-click **Cotypist Migration** tool to import readable writing history, style preferences, per-app rules and historical stats. Encrypted history requires the installed Cotypist framework and its database key in Keychain.
-- **Natural Keyboard Controls**:
-  - `Tab`: Accept completion or inline correction.
-  - `Option + Tab` (or `` ` ``): Accept next word.
-  - `Escape`: Dismiss suggestion.
-- **Interactive Playground & Analytics**:
-  - Built-in live Playground for testing completions, corrections, slash snippets, and word alternatives, plus local analytics for words and time saved.
+## Models and privacy
 
----
+**Models → Source** offers four choices.
+
+- **On this Mac** uses the bundled Metal engine. Setup recommends Qwen 3.5 4B on Macs with at least 24 GB of memory, 2B with at least 16 GB, or 0.8B otherwise. Choose 0.8B for speed. New downloads use pinned revisions and are checked against the expected size and SHA-256 before installation.
+- **Built-in predictor** works without a download. It also takes over when a model is unavailable.
+- **Ollama on this Mac** lists models installed on the loopback server at `127.0.0.1:11434`.
+- **Tailscale** looks for Ollama on online devices only when you open the device chooser. Discovery queries model lists and sends no writing. The selected device is remembered by its Tailscale ID and checked again before each request. FreeTypist skips models marked as cloud-hosted.
+
+**Privacy** controls recording, context and local activity counts. Saving accepted suggestions with nearby text, recording other writing, using window context and reading clipboard text are off by default. Older versions saved recording as enabled automatically, so recording requires a fresh opt-in on upgrade. Existing samples remain available in **Writing History** for search and deletion. History is stored as plain text under `~/Library/Application Support/FreeTypist`. **Writing Style** controls how saved history and separate spelling feedback are used. Playground drafts are excluded from writing history. Spelling feedback can still remember individual decisions in the Playground.
+
+FreeTypist skips secure and unreadable fields, recognised private windows and excluded apps. Secret and private-window detection can miss sensitive text. Use **App Rules → Exclude app** for sensitive apps. **General → Playground only** switches off the global keyboard hook.
+
+### Optional Tailscale setup
+
+1. Connect both machines to Tailscale. On a trusted host with an installed Ollama model, bind Ollama to that host’s Tailscale address. Restrict access to port 11434 to your intended devices. On a Mac or Linux host with the Tailscale CLI, start Ollama with cloud features disabled with the following command.
+
+   ```sh
+   ip=$(tailscale ip -4) && test -n "$ip" && OLLAMA_NO_CLOUD=1 OLLAMA_HOST="$ip:11434" ollama serve
+   ```
+
+2. In FreeTypist, choose **Models → Source → Tailscale**, select the device and model, then choose **Use This Device**. The host can read and retain up to 320 characters from the current line before the cursor per request. Clipboard context, saved samples, window details and custom instructions stay on this Mac. Only use a host whose operator and configuration you trust.
+3. Use **App Rules → Keep suggestions on this Mac** for individual apps. They use the built-in predictor while Tailscale is selected. Choose **Use This Mac Only** in the menu bar to switch back everywhere.
 
 ## Quick Start
 
-Requires an Apple silicon Mac with macOS 14 or later and Swift 6 to build. App packaging downloads the official llama.cpp `b11669` engine, verifies its SHA-256 and bundles its libraries. The portable engine targets macOS 13.3; it avoids accidentally requiring the build machine's OS through Homebrew libraries. Set `LLAMA_SERVER_PATH` to override it with a compatible local build.
+Requires an Apple silicon Mac with macOS 14 or later and Swift 6 to build. App packaging downloads the official llama.cpp `b11669` engine, verifies its SHA-256 and bundles its libraries. The portable engine targets macOS 13.3 and avoids accidentally requiring the build machine's OS through Homebrew libraries. Set `LLAMA_SERVER_PATH` to override it with a compatible local build.
 
-Without the engine or a downloaded model, the built-in predictor, spelling corrections and snippets still work. Models download from Hugging Face; inference runs locally. The new Qwen 3.5 GGUFs are from [Unsloth](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF), based on [Qwen's models](https://huggingface.co/Qwen/Qwen3.5-0.8B).
+Without the engine or a downloaded model, the built-in predictor, spelling corrections and snippets still work. The bundled engine runs downloaded models locally. The new Qwen 3.5 GGUFs are from [Unsloth](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF), based on [Qwen's models](https://huggingface.co/Qwen/Qwen3.5-0.8B).
 
 ```bash
 # 1. Build the macOS application bundle
@@ -39,9 +53,9 @@ make run
 make install
 ```
 
-On first launch, enable **Accessibility permissions** under **System Settings → Privacy & Security → Accessibility** so FreeTypist can provide inline completions across your macOS apps.
+For suggestions outside the Playground, enable **FreeTypist** under **System Settings → Privacy & Security → Accessibility**.
 
-Drag the app icon from the permission step into the Accessibility app list, then enable FreeTypist. The icon refers to the running app, so it adds the right copy. **Show in Finder** and the list's plus button are available if drag and drop is not accepted. If access still fails, remove the old entry and add this copy again, then reopen FreeTypist. Keep one installed copy at a stable path such as `/Applications/FreeTypist.app`.
+Under **Trouble enabling access?**, drag the app icon into the Accessibility app list, then enable FreeTypist. The icon refers to the running app, so it adds the right copy. **Show in Finder** and the list's plus button are available if drag and drop is not accepted. If access still fails, remove the old entry and add this copy again, then reopen FreeTypist. Keep one installed copy at a stable path such as `/Applications/FreeTypist.app`.
 
 Local builds use ad-hoc signing by default. Each rebuilt executable has a different permission identity, so macOS may require you to add it again. To preserve the signing identity across builds, supply your existing Apple Development or Developer ID certificate:
 
@@ -49,15 +63,15 @@ Local builds use ad-hoc signing by default. Each rebuilt executable has a differ
 SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" make app
 ```
 
-Enable emoji shortcuts and emoticons in General settings. In the Playground, select a word to see synonyms; completions and replacements use the current cursor position. Analytics starts empty and records actual activity. Previously saved history and statistics are preserved.
+Use **Suggestions** to adjust the typing delay, appearance and emoji settings. **Shortcuts** includes abbreviations, slash commands and keyboard behaviour. In the Playground, select a word for synonyms. **Activity** shows local counts. **General** includes Open at login and can import Cotypist preferences, app rules, statistics and writing history when Cotypist is installed. Encrypted imports require the Cotypist framework and its database key in Keychain.
 
-First launch opens Setup: writing defaults, a local model download and real generation test, Accessibility access, then a typing check. Reopen it from **Setup FreeTypist…** in the menu bar or General. It resumes after quitting, including a permission-recovery restart. Basic completions and Playground-only setup are explicit alternatives when a download or permission must wait.
+First launch opens Setup. It resumes after quitting and checks a downloaded model with a real completion. Choose **Use Built-in Predictor** to skip the model download. Reopen setup from the menu bar or **General**.
 
-New installations select **Qwen 3.5 4B** on Macs with at least 24 GB RAM, **Qwen 3.5 2B** with 16 GB, or **Qwen 3.5 0.8B** on smaller Macs. The model is downloaded once and kept outside the app so updates do not download it again. Existing model choices are preserved. Emoji shortcuts default on; optional clipboard and surrounding-window collection default off. Existing preferences are preserved.
+To hide the icon while suggestions keep running, turn off **General → Show in menu bar** or Command-drag the icon off the menu bar. Open FreeTypist from Applications or Spotlight to return to General and restore it. macOS remembers the choice across launches.
 
-FreeTypist detects Cotypist while it is running and offers **Quit Cotypist** in Setup and General. It requests a normal quit and reports a refusal or a pending dialog. To stop Cotypist reopening at login, disable its own **Launch automatically at login** option or use **Manage Login Items…** in General.
+FreeTypist detects Cotypist while it is running and offers **Quit Cotypist** in Setup and General. It requests a normal quit and reports a refusal or a pending dialog. To stop Cotypist reopening at login, disable its own **Launch automatically at login** option or use **Login Items** in System Settings.
 
-**Control–Option–S** checks spelling throughout the current paragraph when the cursor is at its end. It is also available as **Check Paragraph Spelling** in the menu bar. The keyboard shortcut can be disabled in General settings. Enter and keypad Enter always retain the app's normal behaviour, including when an older installation had Enter-to-correct enabled. The check uses the local British English spellchecker, preserves spacing and punctuation, and avoids URLs, code and ambiguous valid words.
+**Control–Option–S** checks spelling throughout the current paragraph when the cursor is at its end. It is also available as **Check Paragraph Spelling** in the menu bar. Disable the key combination in **Shortcuts**. Enter and keypad Enter always retain the app's normal behaviour, including when an older installation had Enter-to-correct enabled. The check uses the local British English spellchecker, preserves spacing and punctuation, and avoids URLs, code and ambiguous valid words.
 
 With inline spelling fixes enabled, finishing a sentence or correcting the current word also checks for earlier mistakes in the current paragraph. **Fix N spelling mistakes · Tab** accepts those corrections together. As you move on to correctly spelt words, earlier mistakes no longer block predictions. Spelling checks run before the AI completion delay, use a short-lived cache and initialise the local dictionary at launch. This does not submit the text.
 
@@ -65,19 +79,21 @@ Inline, clicked-word and paragraph spelling checks share the same rules. Diction
 
 Click inside a misspelt word, move back to it with the arrow keys, or select the whole word to bring its correction back. **Tab** replaces that word, including the part after the cursor, and leaves the surrounding sentence unchanged. This also works when mid-line AI predictions are disabled. Valid words, partial selections, URLs and code are left alone.
 
-**Escape** firmly dismisses the current suggestion while you continue typing. It also lowers confidence in that particular single-word correction without permanently accepting the spelling. Repeated dismissals have more weight, confirmed acceptance moves confidence the other way, and feedback fades with a three-day half-life. Clear spelling repairs need more negative feedback than a weak dictionary guess before being held back. Feedback is local, bounded to 512 correction pairs, and separate from recorded writing. Switch it off or reset it in **Writing Style → Spelling Learning**. For a permanent personal exception, manually add a word to **Words to Always Keep**; the macOS dictionary is unchanged. Dismissing a paragraph with several mistakes suppresses those occurrences while you continue typing, without training on all its words. Ordinary typing, cursor movement, cancelled requests, emoji and snippet dismissals do not teach spelling preferences. A second Escape passes to the app when no suggestion is showing; Enter retains its normal behaviour.
+**Escape** firmly dismisses the current suggestion while you continue typing. It also lowers confidence in that particular single-word correction without permanently accepting the spelling. Repeated dismissals have more weight, confirmed acceptance moves confidence the other way, and feedback fades with a three-day half-life. Clear spelling repairs need more negative feedback than a weak dictionary guess before being held back. Feedback is local, bounded to 512 correction pairs, and separate from recorded writing. Switch it off or reset it in **Writing Style → Spelling**. For a permanent personal exception, manually add a word to **Words to Always Keep**; the macOS dictionary is unchanged. Dismissing a paragraph with several mistakes suppresses those occurrences while you continue typing, without training on all its words. Ordinary typing, cursor movement, cancelled requests, emoji and snippet dismissals do not teach spelling preferences. A second Escape passes to the app when no suggestion is showing; Enter retains its normal behaviour.
 
 Paragraph checking requires a readable text field with a verified selection. It skips selected text, mid-line cursors, secure/excluded fields, recognised search/address controls and paragraphs longer than 2,000 UTF-16 units. Automatic suggestions also skip recognised search/address controls. Inline replacements and paragraph corrections verify the exact field, original text, selection and result; if these change, the edit stops. Chromium/Electron controls bypass the unimplemented selected-text setter and use verified Unicode input. Fields without an Accessibility text setter use individual word replacements for paragraph checking, verified from right to left. Other long replacements require an atomic Accessibility write. Unsupported fields show a notice below the cursor if an attempted replacement cannot be confirmed. Diagnostic logs record the failed operation, without draft text. No clipboard contents are replaced. Apps determine their own undo and rich-text behaviour; Playground supports undo as one edit.
 
-Run `make test` for the regression suite. The tests use isolated settings and files. `FreeTypist --test-local-engine` waits for the selected model to load and checks ten writing examples, including partial words and sentences without a trailing space. It reports first-visible and final generation times, uses a separate loopback port, and exits with an error for failed or invalid completions. Set `FREETYPIST_QA_MODEL` to test a particular GGUF; use isolated `FREETYPIST_DATA_DIRECTORY` and `FREETYPIST_DEFAULTS_SUITE` values when comparing models.
+Install the website test dependencies once with `(cd website && npm ci)`, then run `make test` for the Swift and Node regression suites. The tests use isolated settings and files. `FreeTypist --test-local-engine` waits for the selected model to load and checks ten writing examples, including partial words and sentences without a trailing space. It reports first-visible and final generation times, uses a separate loopback port, and exits with an error for failed or invalid completions. Set `FREETYPIST_QA_MODEL` to test a particular GGUF. Use isolated `FREETYPIST_DATA_DIRECTORY` and `FREETYPIST_DEFAULTS_SUITE` values when comparing models.
 
 Set `FREETYPIST_QA_MODEL=/absolute/path/to/model.gguf` when running `make test` to also exercise repeated Tab acceptance with the real local model on a separate loopback port. This checks generated text through the completion engine and editor range logic. Physical global keyboard-hook testing still needs a person typing in the target app.
 
-Local model requests use examples of completed drafts and continue an assistant prefill through the bundled [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/b11669/tools/server/README.md). When there is no trailing space, the final word is regenerated under an exact prefix constraint, then the already-typed prefix is removed from the output. This lets the tokenizer finish `perform` as `performance` without corrupting the word or guessing whether to insert a space. The editor only appends the new suffix. Abbreviation lists are handled as exact shortcuts, not model instructions. Unrelated history and background are excluded from prompts; Playground does not collect external context or train on its own output. Spelling and emoji checks run before model debounce. Window context is collected in a bounded background task, and accepting a global completion requests the next suggestion.
+Local model requests use examples of completed drafts and continue an assistant prefill through the bundled [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/b11669/tools/server/README.md). When there is no trailing space, the final word is regenerated under an exact prefix constraint, then the already-typed prefix is removed from the output. This lets the tokenizer finish `perform` as `performance` without corrupting the word or guessing whether to insert a space. The editor only appends the new suffix. Abbreviations are exact shortcuts. The Playground excludes saved writing and external context from prompts. Spelling and emoji checks run before model debounce. Window context is collected in a bounded background task, and accepting a global completion requests the next suggestion.
 
-The embedded model streams completed words as they arrive, so Tab can accept them before the full suggestion finishes. Changing text, moving the cursor, dismissing or accepting cancels that stream; late results cannot overwrite the new context. A trailing space is not required, including after a finished sentence. Enter still adds a newline or sends the message immediately. Predictions cannot append a contraction to a completed pronoun (`I` → `I'm`).
+The embedded model streams completed words as they arrive, so Tab can accept them before the full suggestion finishes. Typing the next suggested letters keeps the stream running. Other edits, moving the cursor, dismissal and acceptance cancel the old stream. Late results cannot overwrite the new context. A trailing space is not required, including after a finished sentence. Enter still adds a newline or sends the message immediately. Predictions cannot append a contraction to a completed pronoun (`I` → `I'm`).
 
-The default prediction delay is 80 ms, with the same configured delay before and after a space. Startup runs one synthetic prediction to prepare the inference kernels before the model is marked ready. External suggestions use adjacent character bounds to avoid native text views reporting an empty caret range one line too high. The overlay keeps its position as streamed words arrive, clips long inline suggestions at the display edge, and reuses the caret already read for the request. Clicks, scrolling and app switches invalidate that position.
+The default prediction delay is 80 ms, with the same configured delay before and after a space. Startup runs one synthetic prediction to prepare the inference kernels before the model is marked ready. FreeTypist can finish a distinctive word already in the current draft without a model request. The embedded model withholds weak first-word guesses, especially after a sentence or dash. Press **Control–Shift–Space** to request a suggestion regardless of that confidence check.
+
+FreeTypist uses the font and character bounds beside the cursor when the editor supplies them. Suggestions that would overlap existing text or run past the field appear below the cursor, or above it near the bottom of the screen. If the editor supplies only the bounds of a small field, the suggestion appears beside the field. Clicks, scrolling and app switches clear the position.
 
 ## Downloads and updates
 
@@ -93,9 +109,9 @@ For each release:
 
 The signing key and notarisation credentials stay on the signing Mac. Run signing tools in its normal login session (for example Terminal on that Mac); an SSH security session may report a locked keychain even after it was unlocked in the GUI. The publisher needs Node 24+, `mc` and access to the existing bucket. Website changes use `cd website && npm ci && npm test && npm run deploy` with the existing Cloudflare login. To preview, use `npm run dev` in `website`. Only `npm run deploy` (or `wrangler versions upload`) builds code that reports to GlitchTip; local runs stay off unless `SENTRY_FORCE=1` is set (see `website/README.md`).
 
-## Cotypist feature comparison
+## Historical Cotypist feature comparison
 
-Audit of the supplied Cotypist 2026.5 screenshots against FreeTypist's code on 20 October 2026. A saved preference alone does not count as a working feature. System-wide physical keyboard testing remains outstanding.
+This snapshot compares the supplied Cotypist 2026.5 screenshots with FreeTypist on 20 October 2026. It predates the current settings, privacy controls and Tailscale support. A saved preference alone does not count as a working feature. System-wide physical keyboard testing remains outstanding.
 
 | Area | FreeTypist status |
 | --- | --- |

@@ -49,16 +49,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Initialise the local dictionary before the first typing pause.
         Task { @MainActor in SmartWritingFeatures.warmSpellingChecker() }
 
-        // Open main window so user can immediately see Playground & Settings
+        let openedAtLogin = NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == AEKeyword(keyAELaunchedAsLogInItem)
+        if openedAtLogin && SetupState.shared.isCompleted { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            if SetupState.shared.isCompleted { MenuBarController.shared.openSettings(tab: 0) }
-            else { MenuBarController.shared.openSetup() }
+            MenuBarController.shared.reopen()
         }
 
         print("FreeTypist started.")
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        MenuBarController.shared.reopen()
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        CompletionEngine.shared.dismiss()
+        LearningEngine.shared.flushPendingWrites()
         KeyboardHook.shared.stop()
         PermissionManager.shared.stopMonitoring()
         CotypistMonitor.shared.stopMonitoring()
@@ -105,7 +113,7 @@ struct FreeTypistAppMain {
             let context = PromptContext(precedingText: "thank you for")
             do {
                 let (text, latency) = try await provider.complete(context: context, settings: settings)
-                print("Mock Completion: '\(text)' (\(latency)ms)")
+                print("Offline predictor: \(text.isEmpty ? "no suggestion" : "ready") (\(latency) ms)")
             } catch {
                 print("Mock Error: \(error)")
             }
@@ -171,20 +179,20 @@ struct FreeTypistAppMain {
                 defaults.removePersistentDomain(forName: suite)
                 LocalInferenceService.shared.stopServer()
             } else {
-                print("No downloaded model is selected. Download one in General settings first.")
+                print("No downloaded model is selected. Download one in Models first.")
                 exit(EXIT_FAILURE)
             }
             return
         }
 
         if args.contains("--test-ollama") {
-            let provider = OllamaProvider()
-            let settings = AppSettings.shared
             do {
-                let res = try await provider.testConnection(settings: settings)
-                print("Ollama Connection Test: \(res.success ? "SUCCESS" : "FAILED") - \(res.message) (\(res.latencyMs)ms)")
+                let models = try await OllamaDiscovery.shared.localModels()
+                guard !models.isEmpty else { throw OllamaError.missingModel }
+                print("Local Ollama is ready.")
             } catch {
-                print("Ollama Error: \(error)")
+                print(error.localizedDescription)
+                exit(EXIT_FAILURE)
             }
             return
         }

@@ -78,6 +78,9 @@ final class FreeTypistTests: XCTestCase {
 
     @MainActor
     func testConstantLearningEngine() {
+        let recording = AppSettings.shared.recordWritingForPersonalization
+        AppSettings.shared.recordWritingForPersonalization = true
+        defer { AppSettings.shared.recordWritingForPersonalization = recording }
         let engine = LearningEngine.shared
         engine.recordAcceptedCompletion(
             precedingText: "We deployed the ",
@@ -172,7 +175,10 @@ final class FreeTypistTests: XCTestCase {
             precedingText: "Thank you for ",
             tone: .professional
         )
-        XCTAssertGreaterThanOrEqual(alts.count, 2)
+        XCTAssertEqual(alts.map(\.text), ["your support and feedback on this!", "your assistance and feedback on this!"])
+        let noun = SmartWritingFeatures.generateWordAlternatives(
+            primarySuggestion: " help!", precedingText: "Thanks for your", tone: .natural)
+        XCTAssertEqual(noun.map(\.text), [" support!", " assistance!"])
 
         // Contextual Thesaurus
         let synonyms = SmartWritingFeatures.lookupSynonyms(for: "important")

@@ -4,6 +4,89 @@ import XCTest
 
 final class GhostOverlayTests: XCTestCase {
     @MainActor
+    func testTypingAttributesRespectFontSizeFaceAndTheUsersOffset() throws {
+        let font = try XCTUnwrap(NSFont(name: "Menlo-Bold", size: 28))
+        let native = InlineTextStyle(attributes: [.font: font, .foregroundColor: NSColor.white],
+                                     lineHeight: 34, bundleIdentifier: nil)
+        XCTAssertEqual(native.font(offset: 0), font)
+        XCTAssertEqual(native.font(offset: 1.5).pointSize, 29.5)
+        let ax = InlineTextStyle(attributes: [
+            NSAttributedString.Key("AXFont"): ["AXFontName": "Menlo-Bold", "AXFontSize": 28],
+            NSAttributedString.Key("AXForegroundColor"): NSColor.white.cgColor
+        ], lineHeight: 34, bundleIdentifier: nil)
+        XCTAssertEqual(ax.font(offset: 0), font)
+        XCTAssertEqual(try XCTUnwrap(ax.foreground?.usingColorSpace(.genericGray)?.whiteComponent), 1, accuracy: 0.01)
+        let invalid = InlineTextStyle(attributes: [
+            NSAttributedString.Key("AXFont"): ["AXFontName": "Missing", "AXFontSize": Double.infinity]
+        ], lineHeight: 18, bundleIdentifier: nil)
+        XCTAssertEqual(invalid.font(offset: 0), NSFont.systemFont(ofSize: 14))
+    }
+
+    @MainActor
+    func testMonospacedComposerClearsOneBlockCursorEvenWhenAXReportsANarrowCaret() {
+        let style = InlineTextStyle(attributes: [:], lineHeight: 20,
+                                    bundleIdentifier: "com.t3tools.t3code", glyphWidth: 9)
+        let font = style.font(offset: 0)
+        XCTAssertEqual(font.pointSize, 15)
+        let cell = ("i" as NSString).size(withAttributes: [.font: font]).width
+        XCTAssertEqual(cell, ("W" as NSString).size(withAttributes: [.font: font]).width, accuracy: 0.01)
+        let caret = CGRect(x: 420, y: 500, width: 1, height: 20)
+        let cleared = style.clearingCursor(caret)
+        XCTAssertEqual(cleared.maxX, caret.minX + cell, accuracy: 0.01)
+        XCTAssertEqual(style.clearingCursor(cleared), cleared)
+        XCTAssertEqual(style.inlineText(" isn't working"), "isn't working")
+        XCTAssertEqual(style.inlineText("isn't working"), "isn't working")
+        XCTAssertEqual(InlineTextStyle(pointSize: 15).inlineText(" isn't working"), " isn't working")
+        XCTAssertEqual(InlineTextStyle(pointSize: 15).clearingCursor(caret), caret)
+    }
+
+    @MainActor
+    func testNarrowFieldMovesStreamBelowAndUsesSpaceAboveAtBottomOfScreen() throws {
+        let engine = CompletionEngine.shared
+        let panel = GhostOverlayPanel.shared
+        let settings = AppSettings.shared
+        let badges = settings.showShortcutBadges
+        settings.showShortcutBadges = false
+        defer { engine.dismiss(); panel.invalidateCaretPosition(); settings.showShortcutBadges = badges }
+        let screen = try XCTUnwrap(NSScreen.screens.first).visibleFrame
+        var caret = CGRect(x: screen.midX, y: screen.midY, width: 1, height: 18)
+        let field = CGRect(x: caret.minX - 200, y: caret.minY - 4, width: 240, height: 26)
+        let style = InlineTextStyle(pointSize: 14)
+        engine.currentSuggestion = CompletionItem(fullText: "be ", providerName: "Test")
+        panel.updatePosition(caretScreenRect: caret, style: style, field: field)
+        XCTAssertEqual(panel.frame.midY, caret.midY, accuracy: 1)
+        engine.currentSuggestion = CompletionItem(fullText: "be ready by Friday", providerName: "Test")
+        panel.updatePosition(caretScreenRect: caret, style: style, field: field)
+        XCTAssertEqual(panel.frame.maxY, caret.minY - 6, accuracy: 1)
+        XCTAssertLessThan(panel.frame.width, 260)
+        XCTAssertEqual(engine.currentSuggestion?.remainingText, "be ready by Friday")
+        caret.origin.y = screen.minY + 10
+        panel.updatePosition(caretScreenRect: caret, style: style, field: field, anchorToField: true)
+        XCTAssertEqual(panel.frame.minY, caret.maxY + 6, accuracy: 1)
+        XCTAssertNotNil(AccessibilityService.fieldAnchor(field))
+        XCTAssertNil(AccessibilityService.fieldAnchor(screen))
+    }
+
+    @MainActor
+    func testLargeNativeFontAlignsToTheEditorBaseline() throws {
+        let font = try XCTUnwrap(NSFont(name: "Helvetica", size: 28))
+        let style = InlineTextStyle(attributes: [.font: font], lineHeight: 34, bundleIdentifier: nil)
+        let engine = CompletionEngine.shared
+        let panel = GhostOverlayPanel.shared
+        let badges = AppSettings.shared.showShortcutBadges
+        AppSettings.shared.showShortcutBadges = false
+        defer { engine.dismiss(); panel.invalidateCaretPosition(); AppSettings.shared.showShortcutBadges = badges }
+        let metrics = NSLayoutManager()
+        let caret = CGRect(x: 320, y: 500, width: 1, height: metrics.defaultLineHeight(for: font))
+        for text in ["me ", "me so quickly."] {
+            engine.currentSuggestion = CompletionItem(fullText: text, providerName: "Test")
+            panel.updatePosition(caretScreenRect: caret, style: style)
+            let baseline = panel.frame.maxY - (try XCTUnwrap(panel.contentView)).firstBaselineOffsetFromTop
+            XCTAssertEqual(baseline, caret.maxY - metrics.defaultBaselineOffset(for: font), accuracy: 1)
+        }
+    }
+
+    @MainActor
     func testNativeTextViewCaretUsesTheTextLineRatherThanItsEmptyAXRange() throws {
         let window = NSWindow(contentRect: CGRect(x: 300, y: 300, width: 240, height: 400),
                               styleMask: [.borderless], backing: .buffered, defer: false)

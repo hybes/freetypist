@@ -18,6 +18,7 @@ final class PermissionManager: ObservableObject {
     @Published private(set) var hasRequestedAccess = false
     @Published private(set) var relaunchError: String?
     private var timer: Timer?
+    private var playgroundObserver: AnyCancellable?
     private var activationObserver: AnyCancellable?
 
     var isReady: Bool { readiness == .ready }
@@ -40,15 +41,18 @@ final class PermissionManager: ObservableObject {
         timer.tolerance = 0.3
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        playgroundObserver = AppSettings.shared.$playgroundOnly.removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refresh() }
         activationObserver = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in self?.refresh() }
     }
 
     func refresh() {
         let granted = AccessibilityService.isAccessibilityGranted()
-        if granted {
+        if granted && !AppSettings.shared.playgroundOnly {
             if !KeyboardHook.shared.isRunning { KeyboardHook.shared.start() }
-        } else if KeyboardHook.shared.isRunning {
+        } else if KeyboardHook.shared.isMonitoring {
             KeyboardHook.shared.stop()
             CompletionEngine.shared.dismiss()
         }
@@ -77,7 +81,7 @@ final class PermissionManager: ObservableObject {
     }
 
     func stopMonitoring() {
-        timer?.invalidate(); timer = nil; activationObserver = nil
+        timer?.invalidate(); timer = nil; activationObserver = nil; playgroundObserver = nil
     }
 
     static func relaunchArguments(appURL: URL, processID: Int32, environment: [String: String]) -> [String] {
