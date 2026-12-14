@@ -331,6 +331,20 @@ final class FreeTypistTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingSpellingCorrectionIsCountedOnceWhileTyping() {
+        let stats = freshStats()
+        let engine = CompletionEngine(settings: AppSettings.shared, stats: stats, provider: StubProvider())
+        var text = "Please check the speelling "
+        for letter in "as we go" {
+            text.append(letter)
+            engine.onTextContextChanged(precedingText: text)
+            XCTAssertEqual(engine.activeAutocorrect?.misspelledWord, "speelling")
+        }
+        XCTAssertEqual(stats.totalCompletionsShown, 1)
+        engine.dismiss()
+    }
+
+    @MainActor
     private func makeEngine(provider: any ModelProvider = StubProvider()) -> CompletionEngine {
         let settings = AppSettings.shared
         settings.isEnabled = true

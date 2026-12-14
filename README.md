@@ -1,6 +1,10 @@
 # FreeTypist
 
-FreeTypist is a native macOS menu bar app. It suggests the next few words at the cursor, fixes spelling and expands snippets. Suggestions run on this Mac by default. You can also choose a trusted computer running Ollama on your Tailscale network.
+![FreeTypist app icon](website/public/icon.png)
+
+FreeTypist suggests the next few words as you type in Mac apps. If you notice a typo a few words later, press **Tab** to fix it and keep typing where you left off. Suggestions run on your Mac by default.
+
+**[Download for Mac](https://type.cnnct.uk/download)** · [Try the examples](https://type.cnnct.uk/) · Apple silicon, macOS 14 or later
 
 Try the **Playground** without granting Accessibility access. For other apps, FreeTypist needs a readable text field and Accessibility permission. Use **App Rules** to exclude an app, keep it local or leave Tab to the app.
 
@@ -73,11 +77,11 @@ FreeTypist detects Cotypist while it is running and offers **Quit Cotypist** in 
 
 **Control–Option–S** checks spelling throughout the current paragraph when the cursor is at its end. It is also available as **Check Paragraph Spelling** in the menu bar. Disable the key combination in **Shortcuts**. Enter and keypad Enter always retain the app's normal behaviour, including when an older installation had Enter-to-correct enabled. The check uses the local British English spellchecker, preserves spacing and punctuation, and avoids URLs, code and ambiguous valid words.
 
-With inline spelling fixes enabled, finishing a sentence or correcting the current word also checks for earlier mistakes in the current paragraph. **Fix N spelling mistakes · Tab** accepts those corrections together. As you move on to correctly spelt words, earlier mistakes no longer block predictions. Spelling checks run before the AI completion delay, use a short-lived cache and initialise the local dictionary at launch. This does not submit the text.
+With inline spelling fixes enabled, FreeTypist checks the last eight finished words in the current paragraph as you type. **Tab** fixes the most recent mistake and keeps your cursor where you were typing. For example, typing `Please check the speelling before we send this over` and pressing Tab changes only `speelling` to `spelling`. **Escape** skips that occurrence so you can carry on with predictions. Finishing a sentence or completing another misspelt word still checks the whole paragraph. **Fix N spelling mistakes · Tab** accepts those corrections together.
 
 Inline, clicked-word and paragraph spelling checks share the same rules. Dictionary queries include nearby sentence text, valid British and American spellings retain their meaning, and common development terms such as `navbar` are preserved. In technical prose, unfamiliar terms require stronger typo evidence than a general dictionary guess. Missing-apostrophe repairs wait for a word boundary, so `im` can still become `important`. This is conservative local spelling correction, not a model-based grammar rewrite.
 
-Click inside a misspelt word, move back to it with the arrow keys, or select the whole word to bring its correction back. **Tab** replaces that word, including the part after the cursor, and leaves the surrounding sentence unchanged. This also works when mid-line AI predictions are disabled. Valid words, partial selections, URLs and code are left alone.
+Click inside a misspelt word, move back to it with the arrow keys, or select the whole word to check it again, even after skipping it with Escape. Your spelling preferences still apply. **Tab** replaces that word, including the part after the cursor, and leaves the surrounding sentence unchanged. This also works when mid-line AI predictions are disabled. Valid words, partial selections, URLs and code are left alone.
 
 **Escape** firmly dismisses the current suggestion while you continue typing. It also lowers confidence in that particular single-word correction without permanently accepting the spelling. Repeated dismissals have more weight, confirmed acceptance moves confidence the other way, and feedback fades with a three-day half-life. Clear spelling repairs need more negative feedback than a weak dictionary guess before being held back. Feedback is local, bounded to 512 correction pairs, and separate from recorded writing. Switch it off or reset it in **Writing Style → Spelling**. For a permanent personal exception, manually add a word to **Words to Always Keep**; the macOS dictionary is unchanged. Dismissing a paragraph with several mistakes suppresses those occurrences while you continue typing, without training on all its words. Ordinary typing, cursor movement, cancelled requests, emoji and snippet dismissals do not teach spelling preferences. A second Escape passes to the app when no suggestion is showing; Enter retains its normal behaviour.
 
@@ -91,7 +95,7 @@ Local model requests use examples of completed drafts and continue an assistant 
 
 The embedded model streams completed words as they arrive, so Tab can accept them before the full suggestion finishes. Typing the next suggested letters keeps the stream running. Other edits, moving the cursor, dismissal and acceptance cancel the old stream. Late results cannot overwrite the new context. A trailing space is not required, including after a finished sentence. Enter still adds a newline or sends the message immediately. Predictions cannot append a contraction to a completed pronoun (`I` → `I'm`).
 
-The default prediction delay is 80 ms, with the same configured delay before and after a space. Startup runs one synthetic prediction to prepare the inference kernels before the model is marked ready. FreeTypist can finish a distinctive word already in the current draft without a model request. The embedded model withholds weak first-word guesses, especially after a sentence or dash. Press **Control–Shift–Space** to request a suggestion regardless of that confidence check.
+The default prediction delay is 80 ms, with the same configured delay before and after a space. Startup runs one synthetic prediction to prepare the inference kernels before the model is marked ready. FreeTypist can finish a distinctive word already in the current draft without a model request. The embedded model stops before a low-confidence word, even if the start of the suggestion is useful. It is more conservative after a sentence or dash. The built-in predictor skips tied matches. Press **Control–Shift–Space** to request a suggestion regardless of that confidence check.
 
 FreeTypist uses the font and character bounds beside the cursor when the editor supplies them. Suggestions that would overlap existing text or run past the field appear below the cursor, or above it near the bottom of the screen. If the editor supplies only the bounds of a small field, the suggestion appears beside the field. Clicks, scrolling and app switches clear the position.
 

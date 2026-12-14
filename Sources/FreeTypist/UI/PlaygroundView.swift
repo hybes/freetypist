@@ -378,7 +378,7 @@ public struct PlaygroundView: View {
         if let message = replacementFeedback.message ?? engine.lastError {
             Text(message).foregroundStyle(.secondary)
         } else if let paragraph = engine.paragraphSpellingSuggestion {
-            Text("Fix \(paragraph.count) spelling \(paragraph.count == 1 ? "mistake" : "mistakes")")
+            Text(paragraph.suggestionText)
         } else if let typo = engine.activeAutocorrect {
             Text(typo.misspelledWord).strikethrough().foregroundStyle(.secondary)
             Image(systemName: "arrow.right").foregroundStyle(.secondary)

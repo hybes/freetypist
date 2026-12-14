@@ -67,11 +67,11 @@ public struct PromptBuilder {
         var instructions: [String] = []
         // Keep the system prefix stable across sentence boundaries so the
         // server can reuse it instead of processing the whole prompt again.
-        let task = "Continue the same person's unfinished writing."
+        let task = "Continue the writer's exact text by just a few predictable words. Match the language and point of view. Stay on the current topic. Do not answer, explain or invent details."
         let output = includesDraft
-            ? "Copy the draft exactly and add the next few words."
-            : "Return only the next few words."
-        instructions.append("\(task) \(output) Match its tone, language, capitalisation and punctuation. Never reply to the writer. Use only facts in the draft.")
+            ? "Return the draft with the added words only."
+            : "Return only the words to append."
+        instructions.append("\(task) \(output)")
 
         if !context.toneInstruction.isEmpty {
             instructions.append("Tone & Style: \(context.toneInstruction.prefix(300))")
@@ -99,6 +99,7 @@ public struct PromptBuilder {
         var parts: [String] = []
         if context.bundleIdentifier != "com.freetypist.playground" {
             let background = [context.deepContextSummary, context.clipboardSnippet ?? "", context.windowTitle ?? ""]
+                .flatMap { $0.components(separatedBy: .newlines) }
                 .filter { !$0.isEmpty && isRelevantBackground($0, to: draft) }.joined(separator: "\n")
             if !background.isEmpty {
                 parts.append("<background>\n\(background.prefix(600))\n</background>")
@@ -164,13 +165,14 @@ public struct PromptBuilder {
             // Require a new word with its own space, never a second full stop.
             grammar = #"root ::= " " [^\n\r \t,.;:!?'’] [^\n\r]*"#
         }
+        // Short idioms demonstrate the output format without supplying a
+        // subject (such as a mobile menu) for an unrelated draft to inherit.
         let messages = [
             ["role": "system", "content": buildSystemPrompt(context: context, includesDraft: true)],
-            ["role": "user", "content": "Draft: i'll let you know as soon"],
-            ["role": "assistant", "content": "i'll let you know as soon as i can"],
-            // Demonstrate reusing a detail from the draft instead of inventing one.
-            ["role": "user", "content": "Draft: It moved from Tuesday to Friday. See you on"],
-            ["role": "assistant", "content": "It moved from Tuesday to Friday. See you on Friday."],
+            ["role": "user", "content": "Draft: I wanted to let"],
+            ["role": "assistant", "content": "I wanted to let you know."],
+            ["role": "user", "content": "Draft: As soon as"],
+            ["role": "assistant", "content": "As soon as possible."],
             ["role": "user", "content": buildUserPrompt(context: context, draft: prefix, continuationOnly: false)],
             ["role": "assistant", "content": draft]
         ]
@@ -181,14 +183,23 @@ public struct PromptBuilder {
         completionPrompt(context: context).messages
     }
 
+    private static let commonWords: Set<String> = [
+        "thank", "thanks", "please", "should", "could", "would", "there", "their", "about", "this",
+        "that", "with", "have", "been", "will", "your", "just", "think", "need", "want", "like",
+        "make", "from", "what", "when", "where", "more", "some", "them", "they", "here", "know"
+    ]
+
+    static func contextWords(in text: String) -> Set<String> {
+        Set(text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .filter { $0.count >= 4 }.map(String.init)).subtracting(commonWords)
+    }
+
+    static func currentTopic(in prefix: String) -> String {
+        String(prefix.suffix(240).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last ?? "")
+    }
+
     static func isRelevantBackground(_ background: String, to prefix: String) -> Bool {
-        let common: Set<String> = ["thank", "thanks", "please", "should", "could", "would", "there", "their",
-                                   "about", "this", "that", "with", "have", "been", "will", "your", "just"]
-        func words(_ value: String) -> Set<String> {
-            Set(value.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .filter { $0.count >= 4 }.map(String.init)).subtracting(common)
-        }
-        return words(prefix).intersection(words(background)).count >= 2
+        return contextWords(in: currentTopic(in: prefix)).intersection(contextWords(in: background)).count >= 2
             || (prefix.lowercased().hasSuffix("the link") && background.contains("https://"))
     }
 
@@ -327,6 +338,12 @@ public struct PromptBuilder {
         // Reject loops instead of presenting an old sentence as a new completion.
         func words(_ value: String) -> [String] {
             value.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        }
+        // Wait for the writer to begin their name.
+        if draftWords.last?.lowercased() == "is",
+           draft.trimmingCharacters(in: .whitespacesAndNewlines).suffix(24)
+            .range(of: #"(?i)\bmy (?:first |last |full )?name is$"#, options: .regularExpression) != nil {
+            return ""
         }
         let proposedWords = words(text)
         // A chat model can switch speakers at a pause. Reject the opening

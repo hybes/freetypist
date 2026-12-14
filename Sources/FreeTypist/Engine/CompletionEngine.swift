@@ -102,21 +102,23 @@ public final class CompletionEngine: ObservableObject {
             return
         }
 
-        let sameEnvironment = lastBundleId == bundleId && lastWindowTitle == windowTitle
-            && lastDomain == domain && lastAppName == appName && lastFollowingText == followingText
+        let sameField = lastBundleId == bundleId && lastWindowTitle == windowTitle
+            && lastDomain == domain && lastAppName == appName
+        let sameEnvironment = sameField && lastFollowingText == followingText
         if sameEnvironment, !force, !caretMoved, selectedText == lastSelectedText,
            precedingText == lastRequestedText, activeTask != nil || currentSuggestion != nil {
             return
         }
 
         let fullText = precedingText + selectedText + followingText
-        let revisitingText = caretMoved || (
+        let revisitingText = caretMoved || (sameField &&
             (precedingText != lastRequestedText || selectedText != lastSelectedText)
             && fullText.utf8.count == lastRequestedText.utf8.count + lastSelectedText.utf8.count + lastFollowingText.utf8.count
             && fullText == lastRequestedText + lastSelectedText + lastFollowingText
         )
         let canContinue = sameEnvironment && !force && !revisitingText && selectedText.isEmpty
             && lastSelectedText.isEmpty && precedingText.last?.isNewline != true
+        let previousTypo = canContinue ? activeAutocorrect : nil
         let advance = canContinue ? matchingPrediction(for: precedingText) : nil
         if advance == nil { dismiss() }
         if !activeWordAlternatives.isEmpty { activeWordAlternatives = [] }
@@ -129,19 +131,20 @@ public final class CompletionEngine: ObservableObject {
         lastSelectedText = selectedText
         lastRequestedText = precedingText
 
+        let snapshot = TextInputSnapshot(identity: 0, text: fullText,
+            selection: NSRange(location: precedingText.utf16.count, length: selectedText.utf16.count))
         if force || fullText.isEmpty {
             dismissedSuggestions.removeAll(where: isCurrentEnvironment)
         } else if dismissedSuggestions.contains(where: {
             isCurrentEnvironment($0) && $0.text == fullText
-                && $0.selection == NSRange(location: precedingText.utf16.count, length: selectedText.utf16.count)
+                && $0.selection == snapshot.selection && !(revisitingText && $0.singleWord)
         }) {
             dismiss()
             return
         }
 
         let lastCharacter = precedingText.last(where: { !$0.isWhitespace })
-        if offerLocalEdit(precedingText: precedingText, followingText: followingText,
-                          selectedText: selectedText, fullText: fullText, bundleId: bundleId,
+        if offerLocalEdit(in: snapshot, previousTypo: previousTypo, bundleId: bundleId,
                           revisitingText: revisitingText, force: force, lastCharacter: lastCharacter) {
             // A spelling fix or snippet always takes priority, even if the word
             // the writer typed happened to match an in-flight prediction.
@@ -300,27 +303,18 @@ public final class CompletionEngine: ObservableObject {
     }
 
     /// Returns true when a local edit, a selection or a spelling rule precludes prediction.
-    private func offerLocalEdit(precedingText: String, followingText: String, selectedText: String,
-                                fullText: String, bundleId: String?, revisitingText: Bool,
-                                force: Bool, lastCharacter: Character?) -> Bool {
+    private func offerLocalEdit(in snapshot: TextInputSnapshot, previousTypo: AutocorrectSuggestion?,
+                                bundleId: String?, revisitingText: Bool, force: Bool,
+                                lastCharacter: Character?) -> Bool {
+        let precedingText = lastRequestedText
+        let selectedText = lastSelectedText
+        let followingText = lastFollowingText
         let appDisablesAutocorrect = settings.rule(for: bundleId)?.disableAutocorrect ?? false
+        let canOfferSpelling = settings.showSuggestedTypoFixes && !appDisablesAutocorrect
         if revisitingText || !selectedText.isEmpty || followingText.first?.isLetter == true {
-            if settings.showSuggestedTypoFixes && !appDisablesAutocorrect {
-                let snapshot = TextInputSnapshot(identity: 0, text: fullText,
-                    selection: NSRange(location: precedingText.utf16.count, length: selectedText.utf16.count))
-                if let edit = SentenceSpellingCorrector.wordCorrection(in: snapshot,
-                    ignoredWords: settings.rememberedSpellings,
-                    feedback: settings.activeSpellingFeedback,
-                    ignoredRanges: dismissedSpellingRanges(in: fullText, singleWordOnly: true)) {
-                    let word = (snapshot.text as NSString).substring(with: edit.range)
-                    activeAutocorrect = AutocorrectSuggestion(misspelledWord: word, correctedWord: edit.insertion,
-                        replacementLength: word.count, replacementRange: edit.range)
-                    currentSuggestion = CompletionItem(fullText: edit.insertion, providerName: "Autocorrect",
-                                                       replacementLength: word.count)
-                    stats.recordShown(latencyMs: 0)
-                    return true
-                }
-            }
+            // Explicitly returning to a word checks it again, even after Escape.
+            if canOfferSpelling, offerWordCorrection(in: snapshot, target: .atCaret,
+                revisiting: revisitingText) { return true }
             if !selectedText.isEmpty { onTextSelectionChanged(selectedText: selectedText) }
             // Clicking in existing text must not extend or correct a fragment of a valid word.
             if !force || !selectedText.isEmpty || followingText.first?.isLetter == true { return true }
@@ -366,29 +360,17 @@ public final class CompletionEngine: ObservableObject {
             && (settings.hideCompletionsOnSuspectedTypo || settings.showSuggestedTypoFixes)
             ? SmartWritingFeatures.detectAutocorrect(in: precedingText, ignoredWords: settings.rememberedSpellings,
                 feedback: settings.activeSpellingFeedback) : nil
-        // Earlier mistakes must not monopolise every pause while the user writes
-        // the rest of the sentence. Offer the batch at sentence end, or alongside
-        // a correction to the word just typed.
         let paragraph = atWordBoundary && (sentenceEnded || inlineCorrection != nil)
-            && settings.showSuggestedTypoFixes && !appDisablesAutocorrect
-            ? paragraphCorrection(in: TextInputSnapshot(identity: 0,
-                text: precedingText + followingText, selection: NSRange(location: precedingText.utf16.count, length: 0)))
-            : nil
+            && canOfferSpelling ? paragraphCorrection(in: snapshot) : nil
         if let paragraph, paragraph.count > 1 {
             offerParagraphSpelling(paragraph)
             return true
         }
 
-        if let typoFix = inlineCorrection,
-           !isDismissedInlineCorrection(typoFix, precedingText: precedingText, fullText: fullText) {
-            if settings.showSuggestedTypoFixes {
-                activeAutocorrect = typoFix
-                currentSuggestion = CompletionItem(fullText: typoFix.correctedWord, providerName: "Autocorrect",
-                    latencyMs: 1, replacementLength: typoFix.replacementLength)
-                stats.recordShown(latencyMs: 1)
-            } else {
-                currentSuggestion = nil
-            }
+        if let inlineCorrection,
+           !isDismissedInlineCorrection(inlineCorrection, precedingText: precedingText, fullText: snapshot.text) {
+            if canOfferSpelling { offerAutocorrect(inlineCorrection) }
+            else { currentSuggestion = nil }
             return true
         }
 
@@ -396,7 +378,8 @@ public final class CompletionEngine: ObservableObject {
             offerParagraphSpelling(paragraph)
             return true
         }
-        return false
+        return canOfferSpelling && !sentenceEnded
+            && offerWordCorrection(in: snapshot, target: .recent, previous: previousTypo)
     }
 
     static func predictionDelayMs(configured: Int, force: Bool) -> Int {
@@ -463,6 +446,7 @@ public final class CompletionEngine: ObservableObject {
         let deleteCount: Int
         let checksParagraph: Bool
         let replacementRange: NSRange?
+        let resultCaret: Int?
         fileprivate let nextWord: Bool
         fileprivate let originalContext: TextEditingContext
 
@@ -470,7 +454,7 @@ public final class CompletionEngine: ObservableObject {
             guard snapshot.isValid, snapshot.text == originalContext.text,
                   snapshot.selection == originalContext.selection else { return nil }
             if let replacementRange {
-                return TextReplacement(original: snapshot, range: replacementRange, insertion: text)
+                return TextReplacement(original: snapshot, range: replacementRange, insertion: text, caret: resultCaret)
             }
             return TextReplacement.trailing(text, count: deleteCount, in: snapshot)
         }
@@ -500,14 +484,38 @@ public final class CompletionEngine: ObservableObject {
         cancelPrediction()
         return PreparedAcceptance(requestID: requestID, text: value.0, deleteCount: value.1,
                                   checksParagraph: paragraphSpellingSuggestion != nil,
-                                  replacementRange: activeAutocorrect?.replacementRange, nextWord: wordOnly,
+                                  replacementRange: activeAutocorrect?.replacementRange,
+                                  resultCaret: activeAutocorrect?.resultCaret, nextWord: wordOnly,
                                   originalContext: TextEditingContext(text: lastRequestedText + lastSelectedText + lastFollowingText,
                                       selection: NSRange(location: lastRequestedText.utf16.count, length: lastSelectedText.utf16.count)))
     }
 
+    private func offerWordCorrection(in snapshot: TextInputSnapshot, target: SentenceSpellingCorrector.WordTarget,
+                                     revisiting: Bool = false, previous: AutocorrectSuggestion? = nil) -> Bool {
+        guard let edit = SentenceSpellingCorrector.wordCorrection(in: snapshot, target: target,
+            ignoredWords: settings.rememberedSpellings, feedback: settings.activeSpellingFeedback,
+            ignoredRanges: revisiting ? [] : dismissedSpellingRanges(in: snapshot.text)) else { return false }
+        let word = (snapshot.text as NSString).substring(with: edit.range)
+        let typo = AutocorrectSuggestion(misspelledWord: word, correctedWord: edit.insertion,
+            replacementLength: word.count, replacementRange: edit.range, resultCaret: edit.result.selection.location)
+        // The same offer follows the caret as the writer types. Count it
+        // once, avoiding a synchronous stats write on every character.
+        let alreadyShown = previous?.replacementRange == edit.range && previous?.misspelledWord == word
+            && previous?.correctedWord == edit.insertion
+        offerAutocorrect(typo, alreadyShown: alreadyShown)
+        return true
+    }
+
+    private func offerAutocorrect(_ typo: AutocorrectSuggestion, alreadyShown: Bool = false) {
+        activeAutocorrect = typo
+        currentSuggestion = CompletionItem(fullText: typo.correctedWord, providerName: "Autocorrect",
+                                           replacementLength: typo.replacementLength)
+        if !alreadyShown { stats.recordShown(latencyMs: 0) }
+    }
+
     private func offerParagraphSpelling(_ correction: SentenceSpellingCorrection) {
         paragraphSpellingSuggestion = correction
-        currentSuggestion = CompletionItem(fullText: "Fix \(correction.count) spelling \(correction.count == 1 ? "mistake" : "mistakes") · Tab",
+        currentSuggestion = CompletionItem(fullText: correction.suggestionText,
             providerName: "Paragraph spelling", replacementLength: correction.trailingLength)
         isGenerating = false
         stats.recordShown(latencyMs: 0)
@@ -652,8 +660,8 @@ public final class CompletionEngine: ObservableObject {
         rejection.bundleId == lastBundleId && rejection.domain == lastDomain && rejection.windowTitle == lastWindowTitle
     }
 
-    private func dismissedSpellingRanges(in text: String, singleWordOnly: Bool = false) -> [NSRange] {
-        dismissedSuggestions.filter { isCurrentEnvironment($0) && (!singleWordOnly || $0.singleWord) }
+    private func dismissedSpellingRanges(in text: String) -> [NSRange] {
+        dismissedSuggestions.filter { isCurrentEnvironment($0) }
             .flatMap { rejection in
                 rejection.spellingRanges.filter { range in
                     // An unchanged prefix anchors the same occurrence as the user

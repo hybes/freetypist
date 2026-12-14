@@ -44,8 +44,9 @@ public struct AutocorrectSuggestion: Equatable, Sendable {
     public let misspelledWord: String
     public let correctedWord: String
     public let replacementLength: Int
-    /// Used when revisiting a word: the word may extend on both sides of the cursor.
+    /// A correction can precede the cursor or extend on both sides of it.
     public var replacementRange: NSRange? = nil
+    public var resultCaret: Int? = nil
 }
 
 public struct WordAlternativeItem: Identifiable, Equatable, Sendable {

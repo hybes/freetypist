@@ -253,6 +253,13 @@ public final class KeyboardHook: @unchecked Sendable {
             do { try await Task.sleep(until: inputTime + .milliseconds(25), clock: .continuous) } catch { return }
             guard !Task.isCancelled, !AccessibilityService.shared.isPerformingSyntheticInsertion else { return }
             self?.requestCompletionFromContext(caretMoved: caretMoved, inputTime: inputTime)
+            // Some editors publish the new AX selection after the mouse-up or
+            // arrow event. Give a missed word one more read, cancelled on input.
+            if caretMoved, CompletionEngine.shared.currentSuggestion == nil {
+                do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.requestCompletionFromContext(caretMoved: true, inputTime: inputTime)
+            }
         }
     }
 
@@ -270,7 +277,8 @@ public final class KeyboardHook: @unchecked Sendable {
             return false
         }
         let paragraph = acceptance.checksParagraph ? engine.paragraphCorrection(in: snapshot) : nil
-        guard !acceptance.checksParagraph || paragraph != nil else { engine.dismiss(); return false }
+        guard !acceptance.checksParagraph || paragraph?.edit.result == edit.result else { engine.dismiss(); return false }
+        contextRefreshTask?.cancel()
         Task { @MainActor in
             let result: TextReplacementResult
             if let paragraph { result = await service.apply(paragraph, to: target) }
@@ -279,7 +287,8 @@ public final class KeyboardHook: @unchecked Sendable {
                 engine.commitAcceptance(acceptance)
                 MenuBarController.shared.rebuildMenu()
                 // The swallowed Tab produces no ordinary key event to request the next completion.
-                self.scheduleContextRefresh(caretMoved: acceptance.replacementRange != nil)
+                let revisited = acceptance.replacementRange.map { NSMaxRange($0) >= snapshot.selection.location } ?? false
+                self.scheduleContextRefresh(caretMoved: revisited)
             } else {
                 engine.dismiss()
                 if result == .unsupported {

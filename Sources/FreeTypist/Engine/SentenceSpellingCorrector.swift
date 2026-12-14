@@ -9,6 +9,13 @@ struct SentenceSpellingCorrection {
         wordEdits.map { (($0.original.text as NSString).substring(with: $0.range), $0.insertion) }
     }
 
+    var suggestionText: String {
+        if count == 1, let (word, correction) = spellingPairs.first {
+            return "\(word) → \(correction) · Tab"
+        }
+        return "Fix \(count) spelling mistakes · Tab"
+    }
+
     /// Preserve the tail when applying a correction through the Playground's native undo path.
     var trailingInsertion: String {
         (edit.result.text as NSString).substring(with: NSRange(
@@ -28,33 +35,51 @@ enum SentenceSpellingCorrector {
     private static let protectedText = try! NSRegularExpression(
         pattern: #"`[^`]*(?:`|$)|(?:https?://|www\.)\S+|[^\s]+@[^\s]+|\S*[/_:=#\\]\S*|\b\S+\.\p{L}{2,}\b|\b\S*\d\S*\b"#)
 
-    /// Check the complete word under the cursor, or an exactly selected word.
-    /// Do not interpret the prefix before a click as an unfinished misspelling.
-    static func wordCorrection(in snapshot: TextInputSnapshot, ignoredWords: Set<String> = [],
+    enum WordTarget { case atCaret, recent }
+
+    /// A click targets just that word. While typing, look back over a short,
+    /// stable prefix so the dictionary cache survives each new keystroke.
+    static func wordCorrection(in snapshot: TextInputSnapshot, target: WordTarget = .atCaret,
+                               ignoredWords: Set<String> = [],
                                feedback: [String: SpellingFeedback] = [:],
                                ignoredRanges: [NSRange] = []) -> TextReplacement? {
         guard snapshot.isValid else { return nil }
         let text = snapshot.text as NSString
         let paragraphRange = text.paragraphRange(for: snapshot.selection)
         guard paragraphRange.length <= 2_000 else { return nil }
-        let paragraph = text.substring(with: paragraphRange)
-        let range = NSRange(location: 0, length: paragraph.utf16.count)
+        var paragraph = text.substring(with: paragraphRange)
         let selection = NSRange(location: snapshot.selection.location - paragraphRange.location,
                                 length: snapshot.selection.length)
-        guard let match = words.matches(in: paragraph, range: range).first(where: {
-            if selection.length > 0 { return $0.range == selection }
-            return selection.location >= $0.range.location && selection.location <= NSMaxRange($0.range)
-        }), !protectedText.matches(in: paragraph, range: range).contains(where: {
-            NSIntersectionRange($0.range, match.range).length > 0
-        }) else { return nil }
-        let absoluteRange = NSRange(location: paragraphRange.location + match.range.location, length: match.range.length)
-        guard !ignoredRanges.contains(where: { NSIntersectionRange($0, absoluteRange).length > 0 }) else { return nil }
-        let word = (paragraph as NSString).substring(with: match.range)
-        guard let fixed = SmartWritingFeatures.completedWordCorrection(word, ignoredWords: ignoredWords, feedback: feedback,
-            context: paragraph, wordRange: match.range),
-              fixed != word else { return nil }
-        return TextReplacement(original: snapshot,
-            range: absoluteRange, insertion: fixed)
+        if target == .recent {
+            guard selection.length == 0,
+                  paragraph.prefix(while: { !$0.isNewline }).utf16.count == selection.location,
+                  let boundary = paragraph.lastIndex(where: { $0.isWhitespace && !$0.isNewline }) else { return nil }
+            paragraph = String(paragraph[..<boundary])
+        }
+        let range = NSRange(location: 0, length: paragraph.utf16.count)
+        let matches = words.matches(in: paragraph, range: range)
+        let candidates: [NSTextCheckingResult]
+        switch target {
+        case .atCaret:
+            candidates = matches.filter {
+                if selection.length > 0 { return $0.range == selection }
+                return selection.location >= $0.range.location && selection.location <= NSMaxRange($0.range)
+            }
+        case .recent:
+            candidates = matches.suffix(8).reversed()
+        }
+        let protected = protectedText.matches(in: paragraph, range: range)
+        for match in candidates {
+            let absoluteRange = NSRange(location: paragraphRange.location + match.range.location, length: match.range.length)
+            guard !protected.contains(where: { NSIntersectionRange($0.range, match.range).length > 0 }),
+                  !ignoredRanges.contains(where: { NSIntersectionRange($0, absoluteRange).length > 0 }) else { continue }
+            let word = (paragraph as NSString).substring(with: match.range)
+            guard let fixed = SmartWritingFeatures.completedWordCorrection(word, ignoredWords: ignoredWords,
+                feedback: feedback, context: paragraph, wordRange: match.range), fixed != word else { continue }
+            let caret = target == .recent ? snapshot.selection.location + fixed.utf16.count - match.range.length : nil
+            return TextReplacement(original: snapshot, range: absoluteRange, insertion: fixed, caret: caret)
+        }
+        return nil
     }
 
     static func correction(in snapshot: TextInputSnapshot, ignoredWords: Set<String> = [],

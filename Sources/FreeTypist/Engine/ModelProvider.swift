@@ -48,42 +48,37 @@ struct CompletionStream {
         // Require more evidence before suggesting one unprompted.
         let atBreak = context.precedingText.last(where: { !$0.isWhitespace })
             .map { "-–—.?!".contains($0) } ?? false
-        minimumLogProbability = log(atBreak ? 0.20 : 0.08)
+        minimumLogProbability = log(atBreak ? 0.20 : 0.18)
         prefixBytes = prompt.regeneratedPrefix.utf8.count
     }
 
-    private mutating func shouldDecline(_ choice: [String: Any], content: String) -> Bool {
-        guard let minimumLogProbability, !content.isEmpty else { return false }
-        let scores = choice["logprobs"] as? [String: Any]
-        guard let tokens = scores?["content"] as? [[String: Any]], !tokens.isEmpty else {
-            // Older runtimes may omit token scores. Never judge a later word
-            // after the first one has already been offered.
-            self.minimumLogProbability = nil
-            return false
-        }
-        var offset = rawText.utf8.count
+    /// Only score new words. The prefix grammar can force a low-probability
+    /// stem or split a word across several tokens. Keep those parts together.
+    private func confidentPrefix(_ choice: [String: Any], content: String) -> String? {
+        guard let minimumLogProbability, !content.isEmpty,
+              let scores = choice["logprobs"] as? [String: Any],
+              let tokens = scores["content"] as? [[String: Any]],
+              tokens.compactMap({ $0["token"] as? String }).joined() == content else { return nil }
+        var prefix = ""
+        var boundary = rawText.isEmpty || rawText.last?.isWhitespace == true
         for token in tokens {
-            guard let piece = token["token"] as? String else { continue }
-            defer { offset += piece.utf8.count }
-            // Grammar forces the already typed stem. A token spanning that
-            // boundary, or a suffix finishing the word, isn't a next-word guess.
-            if offset + piece.utf8.count <= prefixBytes { continue }
-            if prefixBytes > 0, offset < prefixBytes || (offset == prefixBytes && piece.first?.isWhitespace != true) {
-                self.minimumLogProbability = nil
-                return false
+            guard let piece = token["token"] as? String, !piece.isEmpty else { continue }
+            if rawText.utf8.count + prefix.utf8.count >= prefixBytes,
+               boundary || piece.first?.isWhitespace == true,
+               piece.contains(where: { $0.isLetter || $0.isNumber }),
+               let score = token["logprob"] as? Double, score < minimumLogProbability {
+                return prefix
             }
-            guard piece.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
-            self.minimumLogProbability = nil
-            guard let score = token["logprob"] as? Double else { return false }
-            return score < minimumLogProbability
+            prefix += piece
+            boundary = piece.last?.isWhitespace == true
         }
-        return false
+        return nil
     }
 
     /// A partial token cannot advance the visible word boundary.
     @discardableResult
     mutating func consume(_ line: String) throws -> Bool {
-        guard line.hasPrefix("data:") else { return false }
+        guard !finished, line.hasPrefix("data:") else { return false }
         let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
         if data == "[DONE]" { finished = true; return true }
         guard !data.isEmpty else { return false }
@@ -91,8 +86,11 @@ struct CompletionStream {
         if json?["error"] != nil { throw URLError(.badServerResponse) }
         guard let choice = (json?["choices"] as? [[String: Any]])?.first else { return false }
         let content = (choice["delta"] as? [String: Any])?["content"] as? String ?? ""
-        if shouldDecline(choice, content: content) {
-            declined = true
+        if let prefix = confidentPrefix(choice, content: content) {
+            rawText += prefix
+            // End the request before an uncertain word can be shown. The
+            // earlier words, if any, are still useful and can be accepted.
+            declined = rawText.utf8.dropFirst(prefixBytes).allSatisfy { $0 == 32 || $0 == 9 }
             finished = true
             return true
         }
@@ -344,7 +342,8 @@ public struct MockProvider: ModelProvider {
         await PredictionOrigin.current?.usedPredictor()
         let text = OfflinePredictor().complete(context: context, tone: settings.effectiveTone(for: context.bundleIdentifier),
                                                settings: settings)
-        let cleaned = PromptBuilder.cleanCompletionText(text, precedingText: context.precedingText, maxWords: context.maxWords)
+        let cleaned = PromptBuilder.cleanCompletionText(text, precedingText: context.precedingText,
+            maxWords: context.maxWords, preservesWordBoundary: true)
         let result = PromptBuilder.finishAtWordLimit(cleaned, maxWords: context.maxWords) ?? cleaned
         return (result, Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000))
     }

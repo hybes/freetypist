@@ -255,7 +255,7 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
             if words.count >= 5 {
                 let prefix = words.prefix(3).joined(separator: " ")
                 let cont = words.dropFirst(3).prefix(5).joined(separator: " ")
-                learnExplicitTransition(preceding: prefix, continuation: cont, appName: appName, weight: 4)
+                learnExplicitTransition(preceding: prefix + " ", continuation: cont, appName: appName, weight: 4)
             }
         }
         scheduleSave()
@@ -263,6 +263,9 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
 
     // MARK: - N-Gram & Vocabulary Extraction
     private func learnExplicitTransition(preceding: String, continuation: String, appName: String, weight: Int) {
+        // A suffix accepted mid-word ("docum" + "ent") belongs to the
+        // vocabulary, never to a prediction for a separate next word.
+        if preceding.last?.isLetter == true && continuation.first?.isLetter == true { return }
         let cleanCont = continuation.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanCont.count >= 3 else { return }
 
@@ -356,54 +359,49 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         switch strength {
         case .off: return nil
         case .gentle: minScore = 4
-        case .balanced: minScore = 2
-        case .strong: minScore = 1
+        case .balanced: minScore = 3
+        case .strong: minScore = 2
         }
-
-        lock.lock()
-        defer { lock.unlock() }
 
         // Two common words are not enough evidence to reuse an old sentence.
         if words.count >= 3 {
             for n in stride(from: min(4, words.count), through: 3, by: -1) {
                 let key = words.suffix(n).joined(separator: " ").lowercased()
-                if let candidates = ngramMap[key],
-                   let best = candidates.max(by: { $0.value < $1.value }),
-                   best.value >= minScore {
-                    // Avoid repeating what is already in precedingText
-                    if !precedingText.lowercased().contains(best.key.lowercased()) {
-                        let needsLeadingSpace = !(precedingText.last?.isWhitespace ?? false)
-                        return needsLeadingSpace ? " " + best.key : best.key
-                    }
-                }
+                let matches = lock.withLock { ngramMap[key] }
+                guard let matches, let best = matches.max(by: { $0.value < $1.value }),
+                      best.value >= minScore else { continue }
+                guard !matches.contains(where: { $0.key != best.key && $0.value == best.value }),
+                      !precedingText.lowercased().contains(best.key.lowercased()) else { return nil }
+                return precedingText.last?.isWhitespace == true ? best.key : " " + best.key
             }
         }
 
         // 2. If typing mid-word (at Strong or Balanced strength), check learned personal vocabulary
         if (strength == .strong || strength == .balanced),
            let lastChar = precedingText.last, lastChar.isLetter,
-           let currentStem = words.last, currentStem.count >= 3 {
+           let currentStem = words.last, currentStem.count >= 4 {
             let lowerStem = currentStem.lowercased()
-            let matches = vocabularyByStem[String(lowerStem.prefix(3))]?.filter {
-                $0.lowercased().hasPrefix(lowerStem) && $0.count > currentStem.count + 1
+            let matches = lock.withLock {
+                (vocabularyByStem[String(lowerStem.prefix(3))] ?? []).compactMap { word -> (String, Int)? in
+                    guard let count = vocabularyCounts[word], count >= minScore,
+                          word.lowercased().hasPrefix(lowerStem), word.count > currentStem.count + 1,
+                          word.allSatisfy(\.isLetter) else { return nil }
+                    return (word, count)
+                }
             }
-            if let match = matches?.max(by: { (vocabularyCounts[$0] ?? 0) < (vocabularyCounts[$1] ?? 0) }),
-               (vocabularyCounts[match] ?? 0) >= minScore {
-                return String(match.dropFirst(currentStem.count))
+            if let best = matches.max(by: { $0.1 < $1.1 }),
+               !matches.contains(where: { $0.0 != best.0 && $0.1 == best.1 }),
+               OfflinePredictor.canExtendStem(currentStem) {
+                return String(best.0.dropFirst(currentStem.count))
             }
         }
 
         return nil
     }
 
-    private static let commonWords: Set<String> = [
-        "thank", "thanks", "please", "should", "could", "would", "there", "their",
-        "about", "this", "that", "with", "have", "been", "will", "your", "just"
-    ]
-
     private static func keywords(_ text: String) -> Set<String> {
-        Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }
-            .filter { $0.count >= 4 }.map(String.init)).subtracting(commonWords)
+        // Index just the part that the model will see.
+        PromptBuilder.contextWords(in: String(text.trimmingCharacters(in: .whitespacesAndNewlines).suffix(120)))
     }
 
     public func relevantWritingSamples(
@@ -416,7 +414,7 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         guard limit > 0, settings.personalizationStrength != .off,
               settings.canUseWritingHistory(in: appBundleId) else { return [] }
         let draft = String(precedingText.suffix(700)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let queryWords = Self.keywords(draft)
+        let queryWords = PromptBuilder.contextWords(in: PromptBuilder.currentTopic(in: precedingText))
         guard queryWords.count >= 2 else { return [] }
 
         lock.lock()
@@ -520,7 +518,7 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
                 if words.count >= 5 {
                     let prefix = words.prefix(3).joined(separator: " ")
                     let cont = words.dropFirst(3).prefix(5).joined(separator: " ")
-                    learnExplicitTransition(preceding: prefix, continuation: cont, appName: rec.appName, weight: 3)
+                    learnExplicitTransition(preceding: prefix + " ", continuation: cont, appName: rec.appName, weight: 3)
                 }
             }
         }

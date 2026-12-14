@@ -37,7 +37,7 @@ public struct GhostTextView: View {
                     .padding(5)
                     .background(Color(nsColor: .textBackgroundColor))
             } else if let paragraph = engine.paragraphSpellingSuggestion {
-                Text("Fix \(paragraph.count) spelling \(paragraph.count == 1 ? "mistake" : "mistakes") · Tab")
+                Text(paragraph.suggestionText)
                     .font(.system(size: effectiveFontSize))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)

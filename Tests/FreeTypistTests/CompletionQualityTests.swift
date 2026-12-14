@@ -95,6 +95,85 @@ final class CompletionQualityTests: XCTestCase {
         XCTAssertEqual(CompletionEngine.beforeExistingText(" a report", following: "\na report"), " a report")
     }
 
+    func testPromptKeepsOnlyRelevantLinesFromTheCurrentTopic() {
+        let context = PromptContext(precedingText: "The mobile menu is fine.\nPlease send the train timetable ",
+            deepContextSummary: "Review mobile menu options\nTrain timetable for Monday\nA garden party")
+        let prompt = PromptBuilder.buildUserPrompt(context: context)
+        XCTAssertTrue(prompt.contains("Train timetable for Monday"))
+        XCTAssertFalse(prompt.contains("Review mobile menu options"))
+        XCTAssertFalse(prompt.contains("garden party"))
+        let messages = PromptBuilder.completionMessages(context: PromptContext(precedingText: "We need to "))
+        XCTAssertFalse(messages.contains { $0["content"]?.contains("mobile menu") == true })
+        XCTAssertFalse(PromptBuilder.isRelevantBackground("I think we need a new computer", to: "I think we need to "))
+    }
+
+    func testContinuationsDoNotAnswerTheWriterOrInventTheirName() {
+        XCTAssertEqual(PromptBuilder.cleanCompletionText(" Yes, of course.", precedingText: "Is that right?"), "")
+        XCTAssertEqual(PromptBuilder.cleanCompletionText("If so, when?", precedingText: "Can you help? "), "If so, when?")
+        XCTAssertEqual(PromptBuilder.cleanCompletionText(" Alex.", precedingText: "Hello, my name is "), "")
+        XCTAssertEqual(PromptBuilder.cleanCompletionText("ex.", precedingText: "My name is Al",
+                                                         preservesWordBoundary: true), "ex.")
+        let prompt = PromptBuilder.completionPrompt(context: PromptContext(precedingText: "The build passed."))
+        XCTAssertTrue(prompt.grammar?.hasPrefix(#"root ::= " " "#) == true)
+    }
+
+    func testOfflineSuggestionsAvoidUnrelatedClaimsAndAmbiguousStems() {
+        let predictor = OfflinePredictor()
+        func suggest(_ text: String) -> String {
+            predictor.complete(context: PromptContext(precedingText: text, bundleIdentifier: "com.freetypist.playground"), tone: .natural)
+        }
+        for prefix in ["We need to ", "The issue is ", "I think ", "Can we ", "Let's focus on ",
+                       "My dog likes the", "I have some", "We can work", "Please send the pro", "This is comp",
+                       "NoThank you for ", "Book a train to "] {
+            XCTAssertEqual(suggest(prefix), "", prefix)
+        }
+        XCTAssertEqual(suggest("Thank you for "), "your help")
+        XCTAssertEqual(suggest("That sounds good to"), " me")
+        XCTAssertEqual(suggest("I'll check the configura"), "tion")
+    }
+
+    func testLearningDoesNotTurnAnAcceptedSuffixIntoANewWordOrBreakTiesArbitrarily() {
+        let learning = LearningEngine(storageURL: AppStorage.directory.appendingPathComponent(UUID().uuidString))
+        let records = [
+            WritingHistoryRecord(appBundleIdentifier: "test.editor", appName: "Test",
+                textUpToCursor: "Please send the docum", acceptedCompletion: "ent", wasAcceptedCompletion: true),
+            WritingHistoryRecord(appBundleIdentifier: "test.editor", appName: "Test",
+                textUpToCursor: "Next stop is ", acceptedCompletion: "York", wasAcceptedCompletion: true),
+            WritingHistoryRecord(appBundleIdentifier: "test.editor", appName: "Test",
+                textUpToCursor: "Next stop is ", acceptedCompletion: "Bath", wasAcceptedCompletion: true)
+        ]
+        _ = learning.importMigratedRecords(records)
+        XCTAssertNotEqual(learning.predictFromLearnedHistory(precedingText: "Please send the docum", strength: .strong), " ent")
+        XCTAssertNil(learning.predictFromLearnedHistory(precedingText: "Next stop is ", strength: .strong))
+    }
+
+    func testWeakWordNeverAppearsInStreamOrFinalResult() throws {
+        let context = PromptContext(precedingText: "Thank you for ", isAutomatic: true)
+        let prompt = PromptBuilder.completionPrompt(context: context)
+        var stream = CompletionStream(context: context, prompt: prompt)
+        try stream.consume(#"data: {"choices":[{"delta":{"content":" your"},"logprobs":{"content":[{"token":" your","logprob":-0.2}]}}]}"#)
+        try stream.consume(#"data: {"choices":[{"delta":{"content":" hamster"},"logprobs":{"content":[{"token":" hamster","logprob":-4.3}]}}]}"#)
+        XCTAssertEqual(stream.completion(context: context), "your")
+        try stream.consume(#"data: {"choices":[{"delta":{"content":" photos "},"finish_reason":"length"}]}"#)
+        XCTAssertEqual(stream.completion(context: context), "your")
+
+        var uncertain = CompletionStream(context: context, prompt: prompt)
+        try uncertain.consume(#"data: {"choices":[{"delta":{"content":" hamster"},"logprobs":{"content":[{"token":" hamster","logprob":-3.1}]}}]}"#)
+        try uncertain.consume(#"data: {"choices":[{"delta":{"content":" photos \n"}}]}"#)
+        XCTAssertEqual(uncertain.completion(context: context), "")
+        try uncertain.consume("data: [DONE]")
+        XCTAssertEqual(uncertain.completion(context: context), "")
+    }
+
+    func testConfidenceDoesNotPenaliseForcedPrefixesOrSubwordTokens() throws {
+        let context = PromptContext(precedingText: "Please send the docum", isAutomatic: true)
+        var stream = CompletionStream(context: context, prompt: PromptBuilder.completionPrompt(context: context))
+        try stream.consume(#"data: {"choices":[{"delta":{"content":" docum"},"logprobs":{"content":[{"token":" docum","logprob":-6}]}}]}"#)
+        try stream.consume(#"data: {"choices":[{"delta":{"content":"ent"},"logprobs":{"content":[{"token":"ent","logprob":-4}]}}]}"#)
+        try stream.consume(#"data: {"choices":[{"delta":{"content":" tomorrow"},"logprobs":{"content":[{"token":" tomorrow","logprob":-4}]},"finish_reason":"stop"}]}"#)
+        XCTAssertEqual(stream.completion(context: context), "ent")
+    }
+
     @MainActor
     func testInlineCorrectionsForReportedRepeatedKeystrokesAndPunctuation() {
         for (wrong, right) in [("outsiide", "outside"), ("playgroundnd", "playground"),

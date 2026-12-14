@@ -141,9 +141,44 @@ final class ContextualSuggestionTests: XCTestCase {
     }
 
     @MainActor
-    func testEarlierMistakesDoNotBlockNextWordsButReturnAtSentenceEnd() async throws {
+    func testRecentTypoStaysAvailableUntilFixedOrDismissed() async throws {
         let engine = CompletionEngine(settings: settings(), provider: PredictableProvider())
-        for text in ["Check speelling and then ", "Check speelling and reeplacement before we ", "The navbar needs ", "I ",
+        let prefix = "👩🏽‍💻 Check the speelling, "
+        for tail in ["a", "as we ", "as we go through the docum", "as we go through the document "] {
+            let text = prefix + tail
+            engine.onTextContextChanged(precedingText: text, bundleId: "test.editor")
+            let correction = try XCTUnwrap(engine.activeAutocorrect, tail)
+            XCTAssertEqual(correction.misspelledWord, "speelling")
+            XCTAssertEqual(correction.correctedWord, "spelling")
+            XCTAssertFalse(engine.isGenerating)
+            let acceptance = try XCTUnwrap(engine.prepareAcceptance(nextWord: false))
+            let edit = try XCTUnwrap(acceptance.replacement(in: snapshot(text)))
+            XCTAssertEqual(edit.range, (text as NSString).range(of: "speelling"))
+            XCTAssertEqual(edit.result.text, "👩🏽‍💻 Check the spelling, " + tail)
+            XCTAssertEqual(edit.result.selection.location, edit.result.text.utf16.count)
+            XCTAssertNil(acceptance.replacement(in: snapshot(text + "x")))
+            XCTAssertNil(acceptance.replacement(in: snapshot(text, caret: 0)))
+            engine.commitAcceptance(acceptance)
+        }
+
+        let draft = "Check speelling and then "
+        engine.onTextContextChanged(precedingText: draft, bundleId: "test.editor")
+        XCTAssertTrue(engine.handleEscape())
+        engine.onTextContextChanged(precedingText: draft + "continue ", bundleId: "test.editor")
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(engine.currentSuggestion?.fullText, "continue writing")
+        engine.onTextContextChanged(precedingText: "Check spee", followingText: "lling and then continue ",
+                                    bundleId: "test.editor", caretMoved: true)
+        XCTAssertEqual(engine.activeAutocorrect?.correctedWord, "spelling")
+        engine.dismiss()
+    }
+
+    @MainActor
+    func testRecentSpellingLeavesPartialWordsAndUnrelatedTextAlone() async throws {
+        let engine = CompletionEngine(settings: settings(), provider: PredictableProvider())
+        for text in ["Check speelling and then we can go back to the start ", "Check speelling\nNext line ",
+                     "Check `speelling` and then ", "Check https://example.com/speelling today ",
+                     "The navbar needs ", "I ", "Please im",
                      "The navbar needs to", "We need to improve the perform", "Can you send the docum"] {
             engine.onTextContextChanged(precedingText: text, bundleId: "com.freetypist.playground")
             try await Task.sleep(for: .milliseconds(20))
@@ -151,9 +186,39 @@ final class ContextualSuggestionTests: XCTestCase {
             XCTAssertEqual(engine.currentSuggestion?.replacementLength, 0)
             XCTAssertNil(engine.paragraphSpellingSuggestion)
         }
+        engine.onTextContextChanged(precedingText: "Check speelling and reeplacement before we ",
+                                    bundleId: "com.freetypist.playground")
+        XCTAssertEqual(engine.activeAutocorrect?.misspelledWord, "reeplacement")
         engine.onTextContextChanged(precedingText: "Check speelling and reeplacement before we finish.",
                                     bundleId: "com.freetypist.playground")
         XCTAssertEqual(engine.paragraphSpellingSuggestion?.count, 2)
+        engine.dismiss()
+    }
+
+    @MainActor
+    func testRecentCorrectionPreservesTheNextParagraphAndRespectsPreferences() throws {
+        let preferences = settings()
+        preferences.enableMidLineCompletions = false
+        let engine = CompletionEngine(settings: preferences, provider: PredictableProvider())
+        let before = "I dont think it is ready yet"
+        let after = "\nThis stays here."
+        engine.onTextContextChanged(precedingText: before, followingText: after, bundleId: "test.editor")
+        let acceptance = try XCTUnwrap(engine.prepareAcceptance(nextWord: false))
+        let edit = try XCTUnwrap(acceptance.replacement(in: snapshot(before + after, caret: before.utf16.count)))
+        XCTAssertEqual(edit.result.text, "I don't think it is ready yet" + after)
+        XCTAssertEqual(edit.result.selection.location, before.utf16.count + 1)
+        engine.commitAcceptance(acceptance)
+
+        preferences.showSuggestedTypoFixes = false
+        engine.onTextContextChanged(precedingText: before, bundleId: "test.editor")
+        XCTAssertNil(engine.activeAutocorrect)
+        preferences.showSuggestedTypoFixes = true
+        preferences.rememberSpelling("dont")
+        engine.onTextContextChanged(precedingText: before, bundleId: "test.editor")
+        XCTAssertNil(engine.activeAutocorrect)
+        preferences.forgetSpelling("dont")
+        engine.onTextContextChanged(precedingText: before, followingText: " today", bundleId: "test.editor")
+        XCTAssertNil(engine.currentSuggestion)
         engine.dismiss()
     }
 

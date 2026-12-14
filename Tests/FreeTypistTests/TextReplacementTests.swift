@@ -24,6 +24,25 @@ final class TextReplacementTests: XCTestCase {
     }
 
     @MainActor
+    func testTabCorrectsOnlyTheEarlierWordAndReturnsToTheDraft() async throws {
+        for direct in [true, false] {
+            let original = snapshot("👩🏽‍💻 Please check the speelling,  then read the rest of this")
+            let engine = CompletionEngine()
+            engine.onTextContextChanged(precedingText: original.text, bundleId: "test.editor")
+            let acceptance = try XCTUnwrap(engine.prepareAcceptance(nextWord: false))
+            let edit = try XCTUnwrap(acceptance.replacement(in: original))
+            let target = TestTarget(original)
+            target.directWrite = direct ? .supported : .unsupported
+            let result = await TextReplacementWriter.apply(edit, to: target)
+            XCTAssertEqual(result, .applied)
+            XCTAssertEqual(target.value.text, "👩🏽‍💻 Please check the spelling,  then read the rest of this")
+            XCTAssertEqual(target.value.selection.location, target.value.text.utf16.count)
+            XCTAssertEqual(target.typedChunks, direct ? [] : ["spelling"])
+            engine.commitAcceptance(acceptance)
+        }
+    }
+
+    @MainActor
     func testWordAtCaretSkipsCodeAddressesPartialSelectionsAndWhitespace() {
         for text in ["https://example.com/speelling", "speelling@example.com", "`speelling`",
                      "my_speelling_variable", "/tmp/speelling.txt", ":speelling:", "ABC123speelling"] {
