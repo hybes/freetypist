@@ -78,13 +78,18 @@ struct CompletionStream {
     /// A partial token cannot advance the visible word boundary.
     @discardableResult
     mutating func consume(_ line: String) throws -> Bool {
-        guard !finished, line.hasPrefix("data:") else { return false }
+        guard line.hasPrefix("data:") else { return false }
         let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if data == "[DONE]" { finished = true; return true }
+        if data == "[DONE]" {
+            guard !finished else { return false }
+            finished = true
+            return true
+        }
         guard !data.isEmpty else { return false }
         let json = try JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any]
         if json?["error"] != nil { throw URLError(.badServerResponse) }
-        guard let choice = (json?["choices"] as? [[String: Any]])?.first else { return false }
+        // Still surface protocol errors, but never extend a finished suggestion.
+        guard !finished, let choice = (json?["choices"] as? [[String: Any]])?.first else { return false }
         let content = (choice["delta"] as? [String: Any])?["content"] as? String ?? ""
         if let prefix = confidentPrefix(choice, content: content) {
             rawText += prefix

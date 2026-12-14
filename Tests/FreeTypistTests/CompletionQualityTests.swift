@@ -174,6 +174,18 @@ final class CompletionQualityTests: XCTestCase {
         XCTAssertEqual(stream.completion(context: context), "ent")
     }
 
+    func testScoredWordsInOneEventStopAtTheFirstWeakWordOnlyOnAutomaticRequests() throws {
+        let event = #"data: {"choices":[{"delta":{"content":" your help tomorrow"},"logprobs":{"content":[{"token":" your","logprob":-0.1},{"token":" help","logprob":-0.3},{"token":" tomorrow","logprob":-3}]},"finish_reason":"stop"}]}"#
+        for automatic in [true, false] {
+            let context = PromptContext(precedingText: "Thank you for ", isAutomatic: automatic)
+            var stream = CompletionStream(context: context, prompt: PromptBuilder.completionPrompt(context: context))
+            XCTAssertTrue(try stream.consume(event))
+            XCTAssertTrue(stream.finished)
+            XCTAssertFalse(try stream.consume(#"data: {"choices":[{"delta":{"content":" again"}}]}"#))
+            XCTAssertEqual(stream.completion(context: context), automatic ? "your help" : "your help tomorrow")
+        }
+    }
+
     @MainActor
     func testInlineCorrectionsForReportedRepeatedKeystrokesAndPunctuation() {
         for (wrong, right) in [("outsiide", "outside"), ("playgroundnd", "playground"),
