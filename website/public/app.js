@@ -111,10 +111,24 @@ const download = document.querySelector('#download');
 const status = document.querySelector('#release-status');
 const releaseStarted = performance.now();
 let releaseStatus;
-fetch('/release.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) }).then(async response => {
+
+async function fetchRelease() {
+  releaseStatus = undefined;
+  const response = await fetch('/release.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
   releaseStatus = response.status;
   if (!response.ok) throw new Error(`Release details returned HTTP ${response.status}`);
-  const release = await response.json();
+  return response.json();
+}
+
+function transientFailure(error) {
+  return error?.name === 'TimeoutError' || releaseStatus === 408 || releaseStatus === 429 || releaseStatus >= 500;
+}
+
+fetchRelease().catch(async error => {
+  if (!transientFailure(error)) throw error;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  return fetchRelease();
+}).then(release => {
   const minimum = release.minimumSystemVersion.replace(/\.0$/, '');
   status.textContent = `Apple silicon · macOS ${minimum}+ · v${release.version} · ${Math.round(release.size / 1e6)} MB`;
   document.querySelector('#notarised').hidden = !release.notarised;
@@ -127,6 +141,8 @@ fetch('/release.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) }
     ...errorAttributes(error), 'url.path': '/release.json', 'http.response.status_code': releaseStatus,
     'duration_ms': duration, 'page.url': location.href, online: navigator.onLine,
   });
+  // /download validates the release independently if the metadata request stalls or fails temporarily.
+  if (transientFailure(error)) return;
   if (!offline) captureException(error, { tags: { operation: 'release_metadata' } });
   status.textContent = 'Please try again in a few minutes.';
   download.textContent = 'Download unavailable';
