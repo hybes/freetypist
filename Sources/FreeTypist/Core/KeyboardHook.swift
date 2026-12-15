@@ -1,71 +1,31 @@
 import Cocoa
 import Carbon
-import CoreGraphics
-import Foundation
+import Combine
 
-public final class KeyboardHook: @unchecked Sendable {
+@MainActor
+public final class KeyboardHook {
     public static let shared = KeyboardHook()
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var eventTap: KeyboardEventTap?
+    private var suggestionObserver: AnyCancellable?
     private var workspaceObserver: NSObjectProtocol?
     var isMonitoring: Bool { eventTap != nil || workspaceObserver != nil }
-    public var isRunning: Bool {
-        guard let eventTap else { return false }
-        return CGEvent.tapIsEnabled(tap: eventTap)
-    }
+    public var isRunning: Bool { eventTap?.isRunning == true }
     private var lastFieldHash: UInt?
     private var sentenceCorrectionInProgress = false
     private var contextRefreshTask: Task<Void, Never>?
 
     private init() {}
 
-    private func trace(_ message: String) {
-        guard ProcessInfo.processInfo.environment["FREETYPIST_DEBUG_KEYBOARD"] == "1" else { return }
-        FileHandle.standardError.write(Data(("FreeTypist keyboard: " + message + "\n").utf8))
-    }
-
     public func start() {
         setupWorkspaceObserver()
-        if AccessibilityService.isAccessibilityGranted() { tryStartEventTap() }
-
-        // PermissionManager owns authorisation monitoring and reconnects.
-    }
-
-    private func tryStartEventTap() {
-        guard !isRunning else { return }
-        if let source = runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        eventTap = nil
-        runLoopSource = nil
-
-        let eventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
-            | (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseUp.rawValue)
-            | (1 << CGEventType.rightMouseDown.rawValue) | (1 << CGEventType.scrollWheel.rawValue)
-        let observer = Unmanaged.passUnretained(self).toOpaque()
-
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: CGEventMask(eventMask),
-            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else {
-                    return Unmanaged.passUnretained(event)
-                }
-                let hook = Unmanaged<KeyboardHook>.fromOpaque(refcon).takeUnretainedValue()
-                return hook.handleEvent(proxy: proxy, type: type, event: event)
-            },
-            userInfo: observer
-        ) else {
-            return
+        guard !isRunning, AccessibilityService.isAccessibilityGranted() else { return }
+        eventTap?.stop()
+        eventTap = KeyboardEventTap { [weak self] input in
+            self?.handle(input) ?? false
         }
-
-        self.eventTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        self.runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        print("FreeTypist: KeyboardHook event tap active.")
+        suggestionObserver = GhostOverlayPanel.shared.$showingSuggestion
+            .sink { [weak eventTap] in eventTap?.setHasSuggestion($0) }
     }
 
     private func setupWorkspaceObserver() {
@@ -75,178 +35,104 @@ public final class KeyboardHook: @unchecked Sendable {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.lastFieldHash = nil
-            self?.contextRefreshTask?.cancel()
             MainActor.assumeIsolated {
                 AccessibilityService.shared.cancelPendingInsertion()
-                ReplacementFeedback.shared.clear()
-                CompletionEngine.shared.dismiss()
-                GhostOverlayPanel.shared.invalidateCaretPosition()
-            }
-            if AppSettings.shared.pausedAppBundleId != nil {
-                AppSettings.shared.pausedAppBundleId = nil
+                self?.resetContext()
+                if AppSettings.shared.pausedAppBundleId != nil {
+                    AppSettings.shared.pausedAppBundleId = nil
+                }
             }
         }
+    }
+
+    private func resetContext() {
+        contextRefreshTask?.cancel()
+        lastFieldHash = nil
+        ReplacementFeedback.shared.clear()
+        CompletionEngine.shared.dismiss()
+        GhostOverlayPanel.shared.invalidateCaretPosition()
     }
 
     public func stop() {
         contextRefreshTask?.cancel()
+        GhostOverlayPanel.shared.invalidateCaretPosition()
         if let obs = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             workspaceObserver = nil
         }
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            if let source = runLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
-        }
+        suggestionObserver = nil
+        eventTap?.stop()
         eventTap = nil
-        runLoopSource = nil
     }
 
-    private func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
-            return Unmanaged.passUnretained(event)
+    private func handle(_ input: KeyboardInput) -> Bool {
+        if input == .pointerDown {
+            resetContext()
+            return false
         }
-
-        if type == .keyUp {
-            return Unmanaged.passUnretained(event)
-        }
-        if type == .leftMouseUp {
-            // Read the selection after the destination app handles the click or drag.
-            if !isTypingInFreeTypist() { scheduleContextRefresh(caretMoved: true) }
-            return Unmanaged.passUnretained(event)
-        }
-        if type == .leftMouseDown || type == .rightMouseDown || type == .scrollWheel {
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontBundleId = front?.bundleIdentifier
+        if front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+            || frontBundleId == "com.freetypist.app"
+            || (frontBundleId != nil && frontBundleId == Bundle.main.bundleIdentifier) {
             contextRefreshTask?.cancel()
-            MainActor.assumeIsolated {
-                AccessibilityService.shared.cancelPendingInsertion()
-                ReplacementFeedback.shared.clear()
-                CompletionEngine.shared.dismiss()
-                GhostOverlayPanel.shared.invalidateCaretPosition()
-            }
-            lastFieldHash = nil
+            return false
         }
-        guard type == .keyDown else {
-            return Unmanaged.passUnretained(event)
-        }
-        trace("Key event received")
-
-        // Ignore synthetic keystrokes posted by AccessibilityService during replacements
-        if event.getIntegerValueField(.eventSourceUserData) == AccessibilityService.syntheticEventMarker {
-            return Unmanaged.passUnretained(event)
-        }
-
-        if isTypingInFreeTypist() {
-            contextRefreshTask?.cancel()
-            trace("Own application; using Playground controls")
-            return Unmanaged.passUnretained(event)
-        }
-
         let settings = AppSettings.shared
-        let frontBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         guard settings.isEnabled, !IsSecureEventInputEnabled(),
               !settings.isAppExcluded(bundleIdentifier: frontBundleId) else {
-            contextRefreshTask?.cancel()
-            lastFieldHash = nil
-            MainActor.assumeIsolated {
-                CompletionEngine.shared.dismiss()
-                GhostOverlayPanel.shared.invalidateCaretPosition()
+            resetContext()
+            return false
+        }
+
+        contextRefreshTask?.cancel()
+        ReplacementFeedback.shared.clear()
+        let engine = CompletionEngine.shared
+        switch input {
+        case .pointerDown: break
+        case .pointerUp:
+            // Read the selection after the destination app handles the click or drag.
+            scheduleContextRefresh(caretMoved: true)
+        case .dismiss:
+            engine.dismiss()
+        case let .refresh(caretMoved, dismiss):
+            if dismiss { engine.dismiss() }
+            scheduleContextRefresh(caretMoved: caretMoved)
+        case let .requestCompletion(repeating):
+            if settings.requestCompletionShortcutEnabled {
+                return repeating || requestCompletionFromContext(force: true)
             }
-            return Unmanaged.passUnretained(event)
-        }
-
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        let flags = event.flags
-        let modifiers = NSEvent.ModifierFlags(rawValue: UInt(flags.rawValue))
-        let paragraphShortcut = settings.paragraphSpellingShortcutEnabled
-            && WritingShortcut.checksParagraph(keyCode: UInt16(keyCode), modifiers: modifiers)
-        let completionShortcut = settings.requestCompletionShortcutEnabled
-            && WritingShortcut.requestsCompletion(keyCode: UInt16(keyCode), modifiers: modifiers)
-        if (paragraphShortcut || completionShortcut) && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
-        MainActor.assumeIsolated {
-            AccessibilityService.shared.cancelPendingInsertion()
-            ReplacementFeedback.shared.clear()
-        }
-        // Sending a message or inserting a newline must never depend on a spelling check.
-        if [36, 76].contains(keyCode) {
-            contextRefreshTask?.cancel()
-            MainActor.assumeIsolated { CompletionEngine.shared.dismiss() }
-            return Unmanaged.passUnretained(event)
-        }
-        if completionShortcut {
-            contextRefreshTask?.cancel()
-            let handled = MainActor.assumeIsolated { requestCompletionFromContext(force: true) }
-            return handled ? nil : Unmanaged.passUnretained(event)
-        }
-        if paragraphShortcut {
-            contextRefreshTask?.cancel()
-            let handled = MainActor.assumeIsolated { checkParagraphSpelling() }
-            if handled { return nil }
-        }
-        let hasActiveSuggestion = hasSuggestion()
-        let tabDisabledInApp = settings.rule(for: frontBundleId)?.disableTabKey ?? false
-
-        // Tab accepts a suggestion; an unmodified backtick accepts its next word.
-        let plainBacktick = keyCode == 50 && flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty
-        if ((keyCode == 48 && !tabDisabledInApp) || plainBacktick) && hasActiveSuggestion
-            && !flags.contains(.maskCommand) && !flags.contains(.maskControl) {
-            let handled = MainActor.assumeIsolated {
-                handleSuggestionAcceptance(nextWord: flags.contains(.maskAlternate) || flags.contains(.maskShift) || plainBacktick)
+            engine.dismiss()
+        case let .checkParagraph(repeating):
+            if settings.paragraphSpellingShortcutEnabled, repeating || checkParagraphSpelling() { return true }
+            engine.dismiss()
+        case let .accept(nextWord, backtick):
+            if !GhostOverlayPanel.shared.showingSuggestion
+                || (!backtick && settings.rule(for: frontBundleId)?.disableTabKey == true) {
+                engine.dismiss()
+                return false
             }
-            return handled ? nil : Unmanaged.passUnretained(event)
-        }
-
-        // Keycode 53 = Escape
-        if keyCode == 53 && hasActiveSuggestion,
-           flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty,
-           AppSettings.shared.escapeBehavior != .passToApp {
-            contextRefreshTask?.cancel()
-            let handled = MainActor.assumeIsolated {
-                let engine = CompletionEngine.shared
-                // Do not learn from an old suggestion if the field or caret
-                // changed before its refresh arrived.
-                guard let target = AccessibilityService.shared.captureTextTarget(), let snapshot = target.snapshot(),
-                      snapshot.identity == lastFieldHash,
-                      engine.matchesContext(snapshot.context, bundleId: frontBundleId) else {
-                    engine.dismiss()
-                    return false
-                }
-                return engine.handleEscape()
+            return handleSuggestionAcceptance(nextWord: nextWord)
+        case .escape:
+            // Do not learn from an old suggestion if the field or caret changed.
+            guard GhostOverlayPanel.shared.showingSuggestion, settings.escapeBehavior != .passToApp,
+                  let (_, snapshot) = AccessibilityService.shared.captureTextTarget(),
+                  snapshot.identity == lastFieldHash,
+                  engine.matchesContext(snapshot.context, bundleId: frontBundleId) else {
+                engine.dismiss()
+                return false
             }
-            return handled ? nil : Unmanaged.passUnretained(event)
+            return engine.handleEscape()
         }
-
-        if keyCode == 53 || keyCode == 48 {
-            // A Tab passed through to the app can focus a different field.
-            // Never treat its existing text as newly typed input.
-            contextRefreshTask?.cancel()
-            MainActor.assumeIsolated { CompletionEngine.shared.dismiss() }
-            return Unmanaged.passUnretained(event)
-        }
-
-        if flags.contains(.maskCommand) || flags.contains(.maskControl) {
-            contextRefreshTask?.cancel()
-            MainActor.assumeIsolated { CompletionEngine.shared.dismiss() }
-            if [0, 6, 7, 9, 51, 123, 124, 125, 126].contains(keyCode) {
-                scheduleContextRefresh(caretMoved: (123...126).contains(keyCode) || keyCode == 0)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
-        let navigationKey = (123...126).contains(keyCode) || [115, 116, 119, 121].contains(keyCode)
-        scheduleContextRefresh(caretMoved: navigationKey)
-
-        return Unmanaged.passUnretained(event)
+        return false
     }
 
     private func scheduleContextRefresh(caretMoved: Bool = false) {
         contextRefreshTask?.cancel()
         let inputTime = ContinuousClock.now
+        // Hide the old position immediately. Keep the stream so matching
+        // keystrokes can advance it once the editor confirms the new caret.
+        GhostOverlayPanel.shared.invalidateCaretPosition()
         contextRefreshTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
             CompletionEngine.shared.cancelPendingPrediction()
@@ -269,7 +155,7 @@ public final class KeyboardHook: @unchecked Sendable {
         let engine = CompletionEngine.shared
         let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         guard !service.isPerformingSyntheticInsertion,
-              let target = service.captureTextTarget(), let snapshot = target.snapshot(),
+              let (target, snapshot) = service.captureTextTarget(),
               snapshot.identity == lastFieldHash, engine.matchesContext(snapshot.context, bundleId: bundle),
               let acceptance = engine.prepareAcceptance(nextWord: nextWord),
               let edit = acceptance.replacement(in: snapshot) else {
@@ -281,6 +167,9 @@ public final class KeyboardHook: @unchecked Sendable {
         contextRefreshTask?.cancel()
         Task { @MainActor in
             let result: TextReplacementResult
+            // The writer deliberately changes the selection. Stop checking
+            // the old one, after the tap has returned the shortcut decision.
+            GhostOverlayPanel.shared.hideOverlay()
             if let paragraph { result = await service.apply(paragraph, to: target) }
             else { result = await service.apply(edit, to: target) }
             if result == .applied {
@@ -311,7 +200,7 @@ public final class KeyboardHook: @unchecked Sendable {
               !service.isPerformingSyntheticInsertion,
               let caret = service.getCurrentCaretInfo(),
               !SecretSanitizer.isPrivateWindow(caret.windowTitle),
-              let target = service.captureTextTarget(), let snapshot = target.snapshot(),
+              let (target, snapshot) = service.captureTextTarget(),
               snapshot.identity == caret.elementHash,
               let correction = SentenceSpellingCorrector.correction(in: snapshot,
                   ignoredWords: settings.rememberedSpellings,
@@ -357,7 +246,6 @@ public final class KeyboardHook: @unchecked Sendable {
 
         if lastFieldHash != caretInfo.elementHash { CompletionEngine.shared.dismiss() }
         lastFieldHash = caretInfo.elementHash
-        GhostOverlayPanel.shared.updatePosition(caretInfo)
 
         CompletionEngine.shared.onTextContextChanged(
             precedingText: caretInfo.precedingText,
@@ -371,32 +259,7 @@ public final class KeyboardHook: @unchecked Sendable {
             force: force,
             inputTime: inputTime
         )
+        GhostOverlayPanel.shared.updatePosition(caretInfo)
         return true
-    }
-
-    private func isTypingInFreeTypist() -> Bool {
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier == ProcessInfo.processInfo.processIdentifier {
-            return true
-        }
-        if let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
-            return bid == Bundle.main.bundleIdentifier || bid == "com.freetypist.app"
-        }
-        return false
-    }
-
-    private func hasSuggestion() -> Bool {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated {
-                let eng = CompletionEngine.shared
-                return eng.currentSuggestion != nil || eng.activeAutocorrect != nil || eng.activeSlashCommand != nil || !eng.activeEmojiCandidates.isEmpty
-            }
-        }
-        return DispatchQueue.main.sync {
-            MainActor.assumeIsolated {
-                let eng = CompletionEngine.shared
-                return eng.currentSuggestion != nil || eng.activeAutocorrect != nil || eng.activeSlashCommand != nil || !eng.activeEmojiCandidates.isEmpty
-            }
-        }
     }
 }

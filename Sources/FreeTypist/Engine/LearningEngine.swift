@@ -101,8 +101,10 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
 
     // Fast in-memory N-gram map: lowercased 2..4 word prefix -> [continuation: score]
     private var ngramMap: [String: [String: Int]] = [:]
-    // Avoid re-tokenising up to 1,500 records on the keyboard thread for each suggestion.
-    private var sampleKeywords: [UUID: Set<String>] = [:]
+    // Positions increase as new records arrive. Inserting at the front of
+    // history therefore doesn't renumber every existing posting.
+    private var samplesByKeyword: [String: Set<Int>] = [:]
+    private var newestPosition = -1
     private var vocabularyByStem: [String: Set<String>] = [:]
     private var exclusionsObserver: AnyCancellable?
     private let settings: AppSettings
@@ -174,8 +176,9 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
             previous.acceptedCompletion = (previous.acceptedCompletion ?? "") + acceptedText
             previous.updatedAt = Date()
             previous.wordCount = record.wordCount
+            removeSample(historyRecords[0], at: newestPosition)
             historyRecords[0] = previous
-            sampleKeywords[previous.id] = Self.keywords(combined)
+            indexSample(previous, at: newestPosition)
         } else {
             insertRecord(record)
         }
@@ -220,9 +223,24 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
     // Called with the history lock held.
     private func insertRecord(_ record: WritingHistoryRecord) {
         historyRecords.insert(record, at: 0)
-        sampleKeywords[record.id] = Self.keywords(record.textUpToCursor + (record.acceptedCompletion ?? ""))
+        newestPosition += 1
+        indexSample(record, at: newestPosition)
         while historyRecords.count > maxHistoryRecords {
-            sampleKeywords.removeValue(forKey: historyRecords.removeLast().id)
+            let oldest = historyRecords.removeLast()
+            removeSample(oldest, at: newestPosition - historyRecords.count)
+        }
+    }
+
+    private func indexSample(_ record: WritingHistoryRecord, at position: Int) {
+        for word in Self.keywords(record.textUpToCursor + (record.acceptedCompletion ?? "")) {
+            samplesByKeyword[word, default: []].insert(position)
+        }
+    }
+
+    private func removeSample(_ record: WritingHistoryRecord, at position: Int) {
+        for word in Self.keywords(record.textUpToCursor + (record.acceptedCompletion ?? "")) {
+            samplesByKeyword[word]?.remove(position)
+            if samplesByKeyword[word]?.isEmpty == true { samplesByKeyword[word] = nil }
         }
     }
 
@@ -419,22 +437,33 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
 
         lock.lock()
         let snapshot = historyRecords
-        let keywords = sampleKeywords
+        let newest = newestPosition
+        let postings = queryWords.compactMap { samplesByKeyword[$0] }
         lock.unlock()
 
-        let scored: [(text: String, score: Int)] = snapshot.compactMap { rec in
-            guard let words = keywords[rec.id] else { return nil }
-            let matches = queryWords.intersection(words).count
-            guard matches >= 2 else { return nil }
-            let full = (rec.textUpToCursor + (rec.acceptedCompletion ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard full.count >= 20, !full.hasPrefix(draft), !draft.contains(full) else { return nil }
-            var score = matches * 2
+        guard postings.count >= 2 else { return [] }
+        var matches = [Int](repeating: 0, count: snapshot.count)
+        for positions in postings {
+            for position in positions { matches[newest - position] += 1 }
+        }
+
+        // Visit newest first to preserve ties. Only inspect the text of
+        // candidates that can still enter the requested two to six samples.
+        var best: [(text: String, score: Int)] = []
+        for index in matches.indices where matches[index] >= 2 {
+            let rec = snapshot[index]
+            var score = matches[index] * 2
             if rec.appBundleIdentifier == appBundleId { score += 5 }
             if let domain, !domain.isEmpty, rec.domain == domain { score += 6 }
             if rec.wasAcceptedCompletion { score += 3 }
-            return (full, score)
+            if best.count == limit, score <= best[limit - 1].score { continue }
+            let full = (rec.textUpToCursor + (rec.acceptedCompletion ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard full.count >= 20, !full.hasPrefix(draft), !draft.contains(full) else { continue }
+            let insertion = best.firstIndex { $0.score < score } ?? best.endIndex
+            best.insert((full, score), at: insertion)
+            if best.count > limit { best.removeLast() }
         }
-        return scored.sorted { $0.score > $1.score }.prefix(limit).map(\.text)
+        return best.map(\.text)
     }
 
     // MARK: - Management & Filtering
@@ -453,19 +482,13 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
     }
 
     public func deleteRecord(id: UUID) {
-        lock.lock()
-        historyRecords.removeAll { $0.id == id }
-        lock.unlock()
-        rebuildIndices()
+        rebuildIndices(removing: { $0.id == id })
         CompletionLRUCache.shared.clear()
         saveImmediately()
     }
 
     public func deleteRecords(forAppBundleId bundleId: String) {
-        lock.lock()
-        historyRecords.removeAll { $0.appBundleIdentifier == bundleId }
-        lock.unlock()
-        rebuildIndices()
+        rebuildIndices(removing: { $0.appBundleIdentifier == bundleId })
         CompletionLRUCache.shared.clear()
         saveImmediately()
     }
@@ -501,10 +524,7 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         }
         let retainedIDs = Set(historyRecords.map(\.id))
         newlyAdded.removeAll { !retainedIDs.contains($0.id) }
-        sampleKeywords = sampleKeywords.filter { retainedIDs.contains($0.key) }
-        for rec in newlyAdded {
-            sampleKeywords[rec.id] = Self.keywords(rec.textUpToCursor + (rec.acceptedCompletion ?? ""))
-        }
+        rebuildSampleIndex()
         lock.unlock()
 
         for rec in newlyAdded {
@@ -537,7 +557,8 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
         vocabularyCounts.removeAll()
         ngramMap.removeAll()
         vocabularyByStem.removeAll()
-        sampleKeywords.removeAll()
+        samplesByKeyword.removeAll()
+        newestPosition = -1
         totalLearnedTokens = 0
         lock.unlock()
         CompletionLRUCache.shared.clear()
@@ -551,23 +572,37 @@ public final class LearningEngine: ObservableObject, @unchecked Sendable {
             && !SecretSanitizer.containsSecrets(record.textUpToCursor + (record.acceptedCompletion ?? ""))
     }
 
-    private func rebuildIndices(excluding excluded: Set<String>? = nil) {
-        lock.lock()
-        ngramMap.removeAll()
-        learnedPhrases.removeAll()
-        vocabularyByStem.removeAll()
-        sampleKeywords.removeAll()
-        vocabularyCounts.removeAll()
-        totalLearnedTokens = 0
-        let snapshot = historyRecords
-        lock.unlock()
-
-        for rec in snapshot.reversed() {
+    // Bulk imports and deletions can reorder history. Replace the index
+    // while holding the history lock so a lookup always sees matching rows.
+    @discardableResult
+    private func rebuildSampleIndex(excluding excluded: Set<String>? = nil) -> [WritingHistoryRecord] {
+        samplesByKeyword.removeAll(keepingCapacity: true)
+        newestPosition = historyRecords.count - 1
+        var eligible: [WritingHistoryRecord] = []
+        for (position, rec) in historyRecords.reversed().enumerated() {
             let skip = excluded?.contains(rec.appBundleIdentifier.lowercased())
                 ?? settings.isAppRecordingExcluded(bundleIdentifier: rec.appBundleIdentifier)
             guard !skip, Self.canIndex(rec) else { continue }
+            indexSample(rec, at: position)
+            eligible.append(rec)
+        }
+        return eligible
+    }
+
+    private func rebuildIndices(excluding excluded: Set<String>? = nil,
+                                removing predicate: ((WritingHistoryRecord) -> Bool)? = nil) {
+        lock.lock()
+        if let predicate { historyRecords.removeAll(where: predicate) }
+        ngramMap.removeAll()
+        learnedPhrases.removeAll()
+        vocabularyByStem.removeAll()
+        vocabularyCounts.removeAll()
+        totalLearnedTokens = 0
+        let snapshot = rebuildSampleIndex(excluding: excluded)
+        lock.unlock()
+
+        for rec in snapshot {
             let full = rec.textUpToCursor + (rec.acceptedCompletion ?? "")
-            lock.withLock { sampleKeywords[rec.id] = Self.keywords(full) }
             learnFromText(full, appName: rec.appName, weight: rec.wasAcceptedCompletion ? 2 : 1)
             if let accepted = rec.acceptedCompletion, !accepted.isEmpty {
                 learnExplicitTransition(preceding: rec.textUpToCursor, continuation: accepted, appName: rec.appName, weight: 3)

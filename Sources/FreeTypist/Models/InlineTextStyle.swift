@@ -29,13 +29,17 @@ struct InlineTextStyle: Sendable, Equatable {
         fontName = symbol ? nil : name ?? family
         let t3 = bundleIdentifier == "com.t3tools.t3code"
         let description = [name, family].compactMap { $0 }.joined(separator: " ").lowercased()
-        useMonospacedFallback = t3 || ["mono", "menlo", "courier", "consolas", "fixed", "code"]
+        let mono = native?.isFixedPitch == true || ["mono", "menlo", "courier", "consolas", "fixed", "code"]
             .contains(where: { description.contains($0) })
-        blockCursor = t3
+        // T3's question fields use a proportional font and a thin insertion
+        // point. Only reserve a whole cell for its monospaced composer.
+        let cell = glyphWidth.map { $0 >= lineHeight * 0.35 && $0 <= lineHeight * 0.65 } ?? false
+        blockCursor = t3 && (mono || (fontName == nil && cell))
+        useMonospacedFallback = mono || blockCursor
         if let size, size.isFinite, (7...96).contains(size), !symbol,
            size <= lineHeight * 1.2, size >= lineHeight * 0.4 {
             pointSize = size
-        } else if t3, let width = glyphWidth, width >= lineHeight * 0.35, width <= lineHeight * 0.65 {
+        } else if blockCursor, let width = glyphWidth, cell {
             // The custom composer exposes a character cell even when its web
             // font isn't installed as a macOS font.
             pointSize = (width / 0.60).rounded()

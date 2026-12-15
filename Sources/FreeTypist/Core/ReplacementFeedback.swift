@@ -18,7 +18,9 @@ final class ReplacementFeedback: ObservableObject {
     }
 
     func clear() {
+        guard message != nil else { return }
         expiry?.cancel()
+        expiry = nil
         message = nil
     }
 }

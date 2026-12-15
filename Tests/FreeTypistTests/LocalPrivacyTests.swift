@@ -169,6 +169,60 @@ final class LocalPrivacyTests: XCTestCase {
         XCTAssertNil(history.predictFromLearnedHistory(precedingText: "proje", strength: .strong))
     }
 
+    func testHistorySearchKeepsRankingAndDropsReplacedOrDeletedWords() throws {
+        let (settings, _, url) = try fixture()
+        settings.recordWritingForPersonalization = true
+        let history = LearningEngine(storageURL: url, settings: settings)
+        func lookup(_ query: String) -> [String] {
+            history.relevantWritingSamples(for: query, appBundleId: "test.editor", domain: nil, strength: .gentle)
+        }
+        let records = (0..<5).map { index in
+            WritingHistoryRecord(updatedAt: Date(timeIntervalSince1970: Double(index)),
+                appBundleIdentifier: index == 0 ? "test.editor" : "other.app", appName: "Test",
+                textUpToCursor: "Check the project schedule for week \(index).")
+        }
+        _ = history.importMigratedRecords(records)
+        XCTAssertEqual(lookup("project schedule"), [records[0].textUpToCursor, records[4].textUpToCursor])
+        XCTAssertTrue(lookup("project project").isEmpty)
+        history.deleteRecord(id: records[0].id)
+        XCTAssertEqual(lookup("project schedule"), [records[4].textUpToCursor, records[3].textUpToCursor])
+        history.deleteRecords(forAppBundleId: "other.app")
+        XCTAssertTrue(lookup("project schedule").isEmpty)
+
+        let start = "Check the project "
+        history.recordAcceptedCompletion(precedingText: start, acceptedText: "plan",
+                                         appName: "Editor", bundleId: "test.editor")
+        XCTAssertEqual(lookup("project plan"), [start + "plan"])
+        history.recordAcceptedCompletion(precedingText: start + "plan", acceptedText: "ning notes.",
+                                         appName: "Editor", bundleId: "test.editor")
+        XCTAssertTrue(lookup("project plan").isEmpty)
+        XCTAssertEqual(lookup("project planning"), [start + "planning notes."])
+        history.eraseAllHistory()
+        XCTAssertTrue(lookup("project planning").isEmpty)
+    }
+
+    func testHistorySearchEvictsTheOldestEntryAtCapacity() throws {
+        let (settings, _, url) = try fixture()
+        settings.recordWritingForPersonalization = true
+        var records = (0..<1499).map { index in
+            WritingHistoryRecord(appBundleIdentifier: "test.editor", appName: "Editor",
+                                 textUpToCursor: "Review the agenda for meeting \(index).")
+        }
+        records.append(WritingHistoryRecord(appBundleIdentifier: "test.editor", appName: "Editor",
+                                            textUpToCursor: "Send the furniture invoice tomorrow."))
+        try JSONEncoder().encode(records).write(to: url)
+        let history = LearningEngine(storageURL: url, settings: settings)
+        func lookup(_ query: String) -> [String] {
+            history.relevantWritingSamples(for: query, appBundleId: "test.editor", domain: nil, strength: .gentle)
+        }
+        XCTAssertEqual(lookup("furniture invoice").count, 1)
+        history.recordAcceptedCompletion(precedingText: "Send the meeting agenda ",
+                                         acceptedText: "this afternoon.", appName: "Editor", bundleId: "test.editor")
+        XCTAssertTrue(lookup("furniture invoice").isEmpty)
+        XCTAssertEqual(lookup("meeting agenda"), ["Send the meeting agenda this afternoon.", records[0].textUpToCursor])
+        history.flushPendingWrites()
+    }
+
     @MainActor
     func testDeletionIsDurableBeforeAnotherSaveAndDoesNotKeepWindowMetadata() throws {
         let (settings, _, url) = try fixture()

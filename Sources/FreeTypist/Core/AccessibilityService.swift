@@ -2,8 +2,25 @@ import Cocoa
 import ApplicationServices
 import Foundation
 
+/// A lightweight check for an editor changing underneath a pending or visible
+/// suggestion. No draft text is needed to verify its position.
+struct SuggestionAnchor: Equatable, Sendable {
+    let pid: pid_t
+    let identity: UInt
+    let selection: NSRange
+    let characterCount: Int
+    let field: CGRect?
+
+    func matches(identity: UInt, selection: NSRange, characterCount: Int?, field: CGRect?) -> Bool {
+        self.identity == identity && self.selection == selection
+            && (characterCount == nil || characterCount == self.characterCount)
+            && self.field == field
+    }
+}
+
 public struct CaretInfo: Sendable {
-    public let elementHash: UInt
+    let anchor: SuggestionAnchor
+    public var elementHash: UInt { anchor.identity }
     public let screenRect: CGRect
     public let hasValidCaretRect: Bool
     public var estimatedFontSize: CGFloat { textStyle.pointSize }
@@ -55,87 +72,51 @@ public final class AccessibilityService: @unchecked Sendable {
         }
         lock.unlock()
 
-        let appAX = AXUIElementCreateApplication(pid)
         if !alreadyEnabled {
+            let appAX = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appAX, 0.04)
             _ = AXUIElementSetAttributeValue(appAX, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             _ = AXUIElementSetAttributeValue(appAX, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         }
     }
 
     public func getCurrentCaretInfo() -> CaretInfo? {
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let appName = frontApp?.localizedName ?? "App"
-        let bundleId = frontApp?.bundleIdentifier
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return nil }
+        let elementPID = frontApp.processIdentifier
+        let appName = frontApp.localizedName ?? "App"
+        let bundleId = frontApp.bundleIdentifier
+        enableEnhancedAccessibilityIfNeeded(for: elementPID)
+        guard let axElement = Self.focusedElement(pid: elementPID, timeout: 0.04) else { return nil }
 
-        if let pid = frontApp?.processIdentifier {
-            enableEnhancedAccessibilityIfNeeded(for: pid)
-        }
-
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, 0.04)
-        var focusedElement: AnyObject?
-        var result = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedElement)
-
-        // Fallback: query the frontmost application'sAXFocusedUIElementAttribute directly
-        if (result != .success || focusedElement == nil), let pid = frontApp?.processIdentifier {
-            let appAX = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appAX, 0.04)
-            result = AXUIElementCopyAttributeValue(appAX, kAXFocusedUIElementAttribute as CFString, &focusedElement)
-        }
-
-        guard result == .success, let element = focusedElement else {
-            return nil
-        }
-        let axElement = element as! AXUIElement
-        AXUIElementSetMessagingTimeout(axElement, 0.04)
-        var elementPID: pid_t = 0
-        guard AXUIElementGetPid(axElement, &elementPID) == .success,
-              elementPID == frontApp?.processIdentifier else { return nil }
-
-        // Skip password / secure text fields automatically
-        var roleObj: AnyObject?
-        var subroleObj: AnyObject?
-        AXUIElementCopyAttributeValue(axElement, kAXRoleAttribute as CFString, &roleObj)
-        AXUIElementCopyAttributeValue(axElement, kAXSubroleAttribute as CFString, &subroleObj)
-        if let subrole = subroleObj as? String, subrole == "AXSecureTextField" {
-            return nil
-        }
-        guard Self.allowsWriting(in: axElement, role: roleObj as? String ?? "", subrole: subroleObj as? String) else {
-            return nil
-        }
+        // Check secure and navigation controls before requesting any text.
+        let control = Self.writingControl(axElement)
+        guard control.allowed else { return nil }
 
         // Read window title if available
         var windowTitle: String?
-        if let pid = frontApp?.processIdentifier {
-            let appAX = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appAX, 0.04)
-            var focusedWin: AnyObject?
-            if AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &focusedWin) == .success,
-               let win = focusedWin {
-                var titleObj: AnyObject?
-                if AXUIElementCopyAttributeValue(win as! AXUIElement, kAXTitleAttribute as CFString, &titleObj) == .success {
-                    windowTitle = titleObj as? String
-                }
+        let appAX = AXUIElementCreateApplication(elementPID)
+        AXUIElementSetMessagingTimeout(appAX, 0.04)
+        var focusedWin: AnyObject?
+        if AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &focusedWin) == .success,
+           let win = focusedWin, CFGetTypeID(win) == AXUIElementGetTypeID() {
+            let window = win as! AXUIElement
+            AXUIElementSetMessagingTimeout(window, 0.04)
+            var titleObj: AnyObject?
+            if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleObj) == .success {
+                windowTitle = titleObj as? String
             }
         }
 
         guard !SecretSanitizer.isPrivateWindow(windowTitle) else { return nil }
         let domain = Self.inferDomain(fromWindowTitle: windowTitle, bundleId: bundleId)
 
-        // 1. Get entire text value
-        var valueObj: AnyObject?
-        _ = AXUIElementCopyAttributeValue(axElement, kAXValueAttribute as CFString, &valueObj)
-        guard let fullText = (valueObj as? String) ?? (valueObj as? NSAttributedString)?.string else { return nil }
-
-        // Acceptance requires this same readable range. Never guess that the
-        // cursor is at the end or send text from an inconsistent AX snapshot.
-        var rangeObj: AnyObject?
-        var selectedRange = CFRange()
-        guard AXUIElementCopyAttributeValue(axElement, kAXSelectedTextRangeAttribute as CFString, &rangeObj) == .success,
-              let rangeObj, CFGetTypeID(rangeObj) == AXValueGetTypeID(),
-              AXValueGetValue(rangeObj as! AXValue, .cfRange, &selectedRange),
-              TextEditingContext.isValidRange(NSRange(location: selectedRange.location, length: selectedRange.length),
-                                              in: fullText) else { return nil }
+        let values = Self.attributes(of: axElement, [kAXValueAttribute, kAXSelectedTextRangeAttribute,
+                                                   kAXPositionAttribute, kAXSizeAttribute])
+        let valueObj = values[0]
+        guard let fullText = (valueObj as? String) ?? (valueObj as? NSAttributedString)?.string,
+              WritingInputPolicy.hasDraft(fullText, placeholder: control.placeholder),
+              let selectedRange = Self.selection(values[1]),
+              TextEditingContext.isValidRange(selectedRange, in: fullText) else { return nil }
         let nsText = fullText as NSString
         let loc = selectedRange.location
         let selLen = selectedRange.length
@@ -143,13 +124,13 @@ public final class AccessibilityService: @unchecked Sendable {
         let selectedText = selLen > 0 ? nsText.substring(with: NSRange(location: loc, length: selLen)) : ""
         let followingText = nsText.substring(from: loc + selLen)
 
-        let field = fieldBounds(axElement)
+        let field = Self.fieldBounds(values[2], values[3])
         var glyphWidth: CGFloat?
         let measured = resolveCaretAXRect(axElement: axElement, nsText: nsText, loc: loc,
                                           glyphWidth: &glyphWidth)
         // A small field is a safe anchor for a separate popover. An estimated
         // column in a scrolled or wrapped document is not a reliable caret.
-        let anchor = measured ?? field.flatMap { Self.fieldAnchor($0) }
+        let anchor = Self.caretAnchor(measured: measured, field: field)
         let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
         let convertedRect = anchor.map { Self.cocoaCaretRect(from: $0, primaryScreenTop: primaryTop) } ?? .zero
         let isVisible = anchor != nil && NSScreen.screens.contains { $0.frame.intersects(convertedRect) }
@@ -160,7 +141,8 @@ public final class AccessibilityService: @unchecked Sendable {
                                     bundleIdentifier: bundleId, glyphWidth: glyphWidth)
 
         return CaretInfo(
-            elementHash: CFHash(axElement),
+            anchor: SuggestionAnchor(pid: elementPID, identity: CFHash(axElement), selection: selectedRange,
+                                     characterCount: nsText.length, field: field),
             screenRect: convertedRect,
             hasValidCaretRect: isVisible,
             textStyle: style,
@@ -230,19 +212,58 @@ public final class AccessibilityService: @unchecked Sendable {
         return attributed.attributes(at: 0, effectiveRange: nil)
     }
 
-    private func fieldBounds(_ element: AXUIElement) -> CGRect? {
+    private static func attributes(of element: AXUIElement, _ keys: [String]) -> [AnyObject?] {
         var values: CFArray?
-        let keys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        if AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &values) == .success,
+           let result = values as? [AnyObject], result.count == keys.count {
+            return result
+        }
+        // Some controls only implement individual attribute queries.
+        return keys.map { key in
+            var value: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(element, key as CFString, &value)
+            return value
+        }
+    }
+
+    private static func selection(_ value: AnyObject?) -> NSRange? {
+        var range = CFRange()
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
+
+    /// Recheck the focused field without fetching its text, font or window
+    /// title. The host can replace its composer without a mouse or key event.
+    static func isCurrent(_ anchor: SuggestionAnchor) -> Bool {
+        guard let element = focusedElement(pid: anchor.pid, timeout: 0.04),
+              CFHash(element) == anchor.identity else { return false }
+        let values = attributes(of: element, [kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute,
+                                             kAXPositionAttribute, kAXSizeAttribute, kAXSubroleAttribute])
+        guard let range = selection(values[0]), values[4] as? String != "AXSecureTextField" else { return false }
+        return anchor.matches(identity: CFHash(element), selection: range,
+                              characterCount: (values[1] as? NSNumber)?.intValue,
+                              field: fieldBounds(values[2], values[3]))
+    }
+
+    private static func fieldBounds(_ origin: AnyObject?, _ dimensions: AnyObject?) -> CGRect? {
         var position = CGPoint.zero
         var size = CGSize.zero
-        guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &values) == .success,
-              let pair = values as? [AnyObject], pair.count == 2,
-              pair.allSatisfy({ CFGetTypeID($0) == AXValueGetTypeID() }),
-              AXValueGetValue(pair[0] as! AXValue, .cgPoint, &position),
-              AXValueGetValue(pair[1] as! AXValue, .cgSize, &size),
+        guard let origin, let dimensions, CFGetTypeID(origin) == AXValueGetTypeID(),
+              CFGetTypeID(dimensions) == AXValueGetTypeID(),
+              AXValueGetValue(origin as! AXValue, .cgPoint, &position),
+              AXValueGetValue(dimensions as! AXValue, .cgSize, &size),
               position.x.isFinite, position.y.isFinite, size.width.isFinite, size.height.isFinite,
               size.width > 24, size.height > 12 else { return nil }
         return CGRect(origin: position, size: size)
+    }
+
+    static func caretAnchor(measured: CGRect?, field: CGRect?) -> CGRect? {
+        guard let field else { return measured }
+        guard let measured else { return fieldAnchor(field) }
+        // Discard stale coordinates after a reflow or scroll. A caret can
+        // sit just on the border of a field.
+        return field.insetBy(dx: -2, dy: -2).contains(CGPoint(x: measured.minX, y: measured.midY)) ? measured : nil
     }
 
     static func fieldAnchor(_ field: CGRect) -> CGRect? {
@@ -337,20 +358,23 @@ public final class AccessibilityService: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return inserting }
         set { lock.lock(); inserting = newValue; lock.unlock() }
     }
-    @MainActor private var insertionGeneration = 0
+    private var insertionGeneration = 0
+
+    func cancelPendingInsertion() { lock.withLock { insertionGeneration &+= 1 } }
 
     @MainActor
-    func cancelPendingInsertion() { insertionGeneration += 1 }
-
-    @MainActor
-    func captureTextTarget() -> AccessibilityTextTarget? {
+    func captureTextTarget() -> (AccessibilityTextTarget, TextInputSnapshot)? {
+        let generation = lock.withLock { insertionGeneration }
         guard let (pid, element) = Self.focusedTextElement() else { return nil }
-        guard Self.allowsWriting(in: element) else { return nil }
-        let generation = insertionGeneration
+        let control = Self.writingControl(element)
+        guard control.allowed else { return nil }
         let target = AccessibilityTextTarget(pid: pid, element: element) { [weak self] in
-            self?.insertionGeneration == generation
+            guard let self else { return false }
+            return lock.withLock { insertionGeneration == generation }
         }
-        return target.snapshot()?.isValid == true ? target : nil
+        guard let snapshot = target.snapshot(), snapshot.isValid,
+              WritingInputPolicy.hasDraft(snapshot.text, placeholder: control.placeholder) else { return nil }
+        return (target, snapshot)
     }
 
     @MainActor
@@ -371,34 +395,34 @@ public final class AccessibilityService: @unchecked Sendable {
 
     @MainActor
     fileprivate static func focusedTextElement() -> (pid_t, AXUIElement)? {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.15)
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let element = focusedElement(pid: pid, timeout: 0.15) else { return nil }
+        return (pid, element)
+    }
+
+    private static func focusedElement(pid: pid_t, timeout: Float) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, timeout)
         var value: CFTypeRef?
         if AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) != .success {
             let system = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(system, 0.15)
+            AXUIElementSetMessagingTimeout(system, timeout)
             _ = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value)
         }
         guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         let element = value as! AXUIElement
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid == front.processIdentifier else { return nil }
-        AXUIElementSetMessagingTimeout(element, 0.15)
-        return (pid, element)
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { return nil }
+        AXUIElementSetMessagingTimeout(element, timeout)
+        return element
     }
 
-    fileprivate static func allowsWriting(in element: AXUIElement, role: String? = nil, subrole: String? = nil) -> Bool {
-        func string(_ attribute: String) -> String? {
-            var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
-            return value as? String
-        }
-        return WritingInputPolicy.allowsSuggestions(
-            role: role ?? string(kAXRoleAttribute) ?? "",
-            subrole: subrole ?? string(kAXSubroleAttribute),
-            labels: [kAXPlaceholderValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute]
-                .compactMap { string($0) })
+    private static func writingControl(_ element: AXUIElement) -> (allowed: Bool, placeholder: String?) {
+        let metadata = attributes(of: element, [kAXRoleAttribute, kAXSubroleAttribute,
+            kAXPlaceholderValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute])
+        let allowed = WritingInputPolicy.allowsSuggestions(role: metadata[0] as? String ?? "",
+            subrole: metadata[1] as? String, labels: metadata.dropFirst(2).compactMap { $0 as? String })
+        return (allowed, metadata[2] as? String)
     }
 }
 

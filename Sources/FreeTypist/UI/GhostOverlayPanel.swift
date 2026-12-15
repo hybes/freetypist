@@ -11,6 +11,10 @@ public final class GhostOverlayPanel: NSPanel {
     private var lastCaretRect: CGRect = .zero
     private var hasValidCaretPosition: Bool = false
     private var caretApplicationPID: pid_t?
+    private var suggestionAnchor: SuggestionAnchor?
+    private var verification: Task<Void, Never>?
+    private var verified = false
+    @Published private(set) var showingSuggestion = false
     private var style = InlineTextStyle(pointSize: 13.5)
     private let textMetrics = NSLayoutManager()
     private var fieldRect: CGRect?
@@ -29,6 +33,7 @@ public final class GhostOverlayPanel: NSPanel {
         )
 
         hidesOnDeactivate = false
+        animationBehavior = .none
         becomesKeyOnlyIfNeeded = true
         ignoresMouseEvents = true
         isOpaque = false
@@ -49,9 +54,12 @@ public final class GhostOverlayPanel: NSPanel {
         CompletionEngine.shared.$currentSuggestion
             .combineLatest(ReplacementFeedback.shared.$message)
             .receive(on: RunLoop.main)
-            .sink { [weak self] suggestion, message in
+            .sink { [weak self] _, _ in
                 guard let self = self else { return }
-                if message != nil || suggestion?.remainingText.isEmpty == false {
+                // Dismissing one suggestion and offering its replacement can
+                // happen in the same turn. Only display the latest state.
+                if ReplacementFeedback.shared.message != nil
+                    || CompletionEngine.shared.currentSuggestion?.remainingText.isEmpty == false {
                     self.showOverlay()
                 } else {
                     self.hideOverlay()
@@ -63,6 +71,7 @@ public final class GhostOverlayPanel: NSPanel {
     public func invalidateCaretPosition() {
         hasValidCaretPosition = false
         caretApplicationPID = nil
+        suggestionAnchor = nil
         lastCaretRect = .zero
         hideOverlay()
     }
@@ -73,11 +82,11 @@ public final class GhostOverlayPanel: NSPanel {
 
     func updatePosition(_ caret: CaretInfo) {
         updatePosition(caretScreenRect: caret.screenRect, style: caret.textStyle,
-                       field: caret.fieldRect, anchorToField: caret.anchorToField)
+                       field: caret.fieldRect, anchorToField: caret.anchorToField, anchor: caret.anchor)
     }
 
     func updatePosition(caretScreenRect: CGRect, style: InlineTextStyle,
-                        field: CGRect? = nil, anchorToField: Bool = false) {
+                        field: CGRect? = nil, anchorToField: Bool = false, anchor: SuggestionAnchor? = nil) {
         guard caretScreenRect != .zero,
               style.pointSize.isFinite, style.pointSize > 0,
               caretScreenRect.origin.x.isFinite,
@@ -88,12 +97,16 @@ public final class GhostOverlayPanel: NSPanel {
             return
         }
 
+        if suggestionAnchor != anchor { hideOverlay() }
+        suggestionAnchor = anchor
         lastCaretRect = style.clearingCursor(caretScreenRect)
         self.style = style
         self.fieldRect = field
         self.anchorToField = anchorToField
         hasValidCaretPosition = true
-        caretApplicationPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        caretApplicationPID = anchor?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard CompletionEngine.shared.currentSuggestion != nil || ReplacementFeedback.shared.message != nil else { return }
+        if anchor != nil { showOverlay(); return }
         if !layoutAtCaret() { hideOverlay() }
     }
 
@@ -143,7 +156,7 @@ public final class GhostOverlayPanel: NSPanel {
             }
             // Size and origin move together. A later content resize must not
             // preserve an old top edge and shift streamed text off its baseline.
-            setFrame(frame, display: false)
+            if self.frame != frame { setFrame(frame, display: false) }
             return true
         }
         // Tab must never accept an invisible completion when the caret is too
@@ -192,14 +205,54 @@ public final class GhostOverlayPanel: NSPanel {
             return
         }
 
-        // KeyboardHook supplies the caret for this request and invalidates it
-        // on clicks, scrolling and app switches. Drawing each streamed word
-        // needs no second read of the focused app's text and window metadata.
+        if let anchor = suggestionAnchor, ReplacementFeedback.shared.message == nil, !verified {
+            if verification == nil { verifyPosition(anchor) }
+            return
+        }
         guard layoutAtCaret() else { hideOverlay(); return }
-        orderFrontRegardless()
+        if !isVisible { orderFrontRegardless() }
+        let actionable = isVisible && ReplacementFeedback.shared.message == nil
+            && CompletionEngine.shared.currentSuggestion != nil
+        if showingSuggestion != actionable { showingSuggestion = actionable }
+    }
+
+    // Check once before the first word, then only while the overlay is up.
+    // Some Electron views change focus without posting AX notifications.
+    private func verifyPosition(_ anchor: SuggestionAnchor) {
+        verification = Task { [weak self] in
+            while !Task.isCancelled {
+                let matches = await Task.detached(priority: .userInitiated) {
+                    AccessibilityService.isCurrent(anchor)
+                }.value
+                guard let self, !Task.isCancelled, self.suggestionAnchor == anchor else { return }
+                let engine = CompletionEngine.shared
+                guard engine.currentSuggestion != nil, ReplacementFeedback.shared.message == nil else {
+                    self.stopVerification()
+                    return
+                }
+                guard matches, NSWorkspace.shared.frontmostApplication?.processIdentifier == anchor.pid else {
+                    self.invalidateCaretPosition()
+                    engine.dismiss()
+                    return
+                }
+                if !self.verified {
+                    self.verified = true
+                    self.showOverlay()
+                }
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+        }
+    }
+
+    private func stopVerification() {
+        verification?.cancel()
+        verification = nil
+        verified = false
     }
 
     public func hideOverlay() {
+        stopVerification()
+        if showingSuggestion { showingSuggestion = false }
         if isVisible {
             orderOut(nil)
         }

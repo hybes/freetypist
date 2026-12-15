@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 
 struct SentenceSpellingCorrection {
     let edit: TextReplacement
@@ -32,8 +33,31 @@ struct SentenceSpellingCorrection {
 @MainActor
 enum SentenceSpellingCorrector {
     private static let words = try! NSRegularExpression(pattern: #"\p{L}[\p{L}\p{M}]*(?:['’][\p{L}\p{M}]+)*"#)
-    private static let protectedText = try! NSRegularExpression(
-        pattern: #"`[^`]*(?:`|$)|(?:https?://|www\.)\S+|[^\s]+@[^\s]+|\S*[/_:=#\\]\S*|\b\S+\.\p{L}{2,}\b|\b\S*\d\S*\b"#)
+    // Only try the email and path alternatives at the start of a token
+    // or after the previous match (\G). Trying every suffix is quadratic.
+    private static let protectedText = try! NSRegularExpression(pattern:
+        #"`[^`]*(?:`|$)|(?:https?://|www\.)\S+|"# +
+        #"(?:\G|(?<!\S))(?:\S+@\S+|\S*[/_:=#\\]\S*)|"# +
+        #"\b\S+\.\p{L}{2,}\b|\b\S*\d\S*\b"#)
+
+    // A new character in an unfinished word leaves the completed prefix
+    // unchanged. Reuse only offsets, never a draft or a correction decision.
+    private struct Scan {
+        let digest: SHA256.Digest
+        let words: [NSRange]
+        let protected: [NSRange]
+    }
+    private static var lastScan: Scan?
+
+    private static func scan(_ paragraph: String) -> Scan {
+        let digest = SHA256.hash(data: Data(paragraph.utf8))
+        if let lastScan, lastScan.digest == digest { return lastScan }
+        let range = NSRange(location: 0, length: paragraph.utf16.count)
+        let result = Scan(digest: digest, words: words.matches(in: paragraph, range: range).map(\.range),
+                          protected: protectedText.matches(in: paragraph, range: range).map(\.range))
+        lastScan = result
+        return result
+    }
 
     enum WordTarget { case atCaret, recent }
 
@@ -56,27 +80,25 @@ enum SentenceSpellingCorrector {
                   let boundary = paragraph.lastIndex(where: { $0.isWhitespace && !$0.isNewline }) else { return nil }
             paragraph = String(paragraph[..<boundary])
         }
-        let range = NSRange(location: 0, length: paragraph.utf16.count)
-        let matches = words.matches(in: paragraph, range: range)
-        let candidates: [NSTextCheckingResult]
+        let tokens = scan(paragraph)
+        let candidates: [NSRange]
         switch target {
         case .atCaret:
-            candidates = matches.filter {
-                if selection.length > 0 { return $0.range == selection }
-                return selection.location >= $0.range.location && selection.location <= NSMaxRange($0.range)
+            candidates = tokens.words.filter {
+                if selection.length > 0 { return $0 == selection }
+                return selection.location >= $0.location && selection.location <= NSMaxRange($0)
             }
         case .recent:
-            candidates = matches.suffix(8).reversed()
+            candidates = tokens.words.suffix(8).reversed()
         }
-        let protected = protectedText.matches(in: paragraph, range: range)
         for match in candidates {
-            let absoluteRange = NSRange(location: paragraphRange.location + match.range.location, length: match.range.length)
-            guard !protected.contains(where: { NSIntersectionRange($0.range, match.range).length > 0 }),
+            let absoluteRange = NSRange(location: paragraphRange.location + match.location, length: match.length)
+            guard !tokens.protected.contains(where: { NSIntersectionRange($0, match).length > 0 }),
                   !ignoredRanges.contains(where: { NSIntersectionRange($0, absoluteRange).length > 0 }) else { continue }
-            let word = (paragraph as NSString).substring(with: match.range)
+            let word = (paragraph as NSString).substring(with: match)
             guard let fixed = SmartWritingFeatures.completedWordCorrection(word, ignoredWords: ignoredWords,
-                feedback: feedback, context: paragraph, wordRange: match.range), fixed != word else { continue }
-            let caret = target == .recent ? snapshot.selection.location + fixed.utf16.count - match.range.length : nil
+                feedback: feedback, context: paragraph, wordRange: match), fixed != word else { continue }
+            let caret = target == .recent ? snapshot.selection.location + fixed.utf16.count - match.length : nil
             return TextReplacement(original: snapshot, range: absoluteRange, insertion: fixed, caret: caret)
         }
         return nil
@@ -94,19 +116,17 @@ enum SentenceSpellingCorrector {
         let paragraph = String(prefix[start...])
         guard !paragraph.isEmpty, paragraph.utf16.count <= 2_000 else { return nil }
         let offset = snapshot.selection.location - paragraph.utf16.count
-        let range = NSRange(location: 0, length: paragraph.utf16.count)
-        let protected = protectedText.matches(in: paragraph, range: range).map(\.range)
+        let tokens = scan(paragraph)
         let nsText = paragraph as NSString
         var changes: [(NSRange, String)] = []
-        for match in words.matches(in: paragraph, range: range) {
-            guard !protected.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { continue }
-            let absoluteRange = NSRange(location: offset + match.range.location, length: match.range.length)
+        for match in tokens.words {
+            guard !tokens.protected.contains(where: { NSIntersectionRange($0, match).length > 0 }) else { continue }
+            let absoluteRange = NSRange(location: offset + match.location, length: match.length)
             guard !ignoredRanges.contains(where: { NSIntersectionRange($0, absoluteRange).length > 0 }) else { continue }
-            let word = nsText.substring(with: match.range)
+            let word = nsText.substring(with: match)
             guard let fixed = SmartWritingFeatures.completedWordCorrection(word, ignoredWords: ignoredWords, feedback: feedback,
-                context: paragraph, wordRange: match.range),
-                  fixed != word else { continue }
-            changes.append((match.range, fixed))
+                context: paragraph, wordRange: match), fixed != word else { continue }
+            changes.append((match, fixed))
         }
         guard let first = changes.first, let last = changes.last else { return nil }
         let span = NSRange(location: first.0.location, length: NSMaxRange(last.0) - first.0.location)

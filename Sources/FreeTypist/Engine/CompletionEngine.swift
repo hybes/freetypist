@@ -212,6 +212,16 @@ public final class CompletionEngine: ObservableObject {
 
             let origin = PredictionOrigin(provider: route)
             let started = DispatchTime.now()
+            // A distinctive word already in the draft needs no history,
+            // clipboard or window context. Its last character is a letter,
+            // so it cannot be a finished sentence to record passively.
+            self.lastError = nil
+            if !force, let suffix = OfflinePredictor.matchingDraftSuffix(precedingText) {
+                origin.usedPredictor()
+                offerPrediction(suffix, origin: origin, started: started, request: id)
+                return
+            }
+
             let context: PromptContext
             if route == .tailscale {
                 // Keep private context out of the provider altogether. It checks the
@@ -255,12 +265,6 @@ public final class CompletionEngine: ObservableObject {
             learning.recordPassiveTyping(text: precedingText, appName: appName, bundleId: bundleId,
                                          domain: domain, windowTitle: windowTitle)
 
-            self.lastError = nil
-            if !force, let suffix = OfflinePredictor.matchingDraftSuffix(precedingText) {
-                origin.usedPredictor()
-                offerPrediction(suffix, origin: origin, started: started, request: id)
-                return
-            }
             self.isGenerating = true
 
             do {
@@ -423,12 +427,21 @@ public final class CompletionEngine: ObservableObject {
         guard let first = existing.first else { return suggestion }
         var result = suggestion[...]
         let offered = suggestion.split(whereSeparator: \.isWhitespace)
+        func sameWord(_ lhs: Substring, _ rhs: Substring) -> Bool {
+            if lhs.caseInsensitiveCompare(rhs) == .orderedSame { return true }
+            // A trailing sentence mark can already be in the editor. Preserve
+            // punctuation inside identifiers and the user's original ending.
+            func stem(_ word: Substring) -> Substring {
+                guard let last = word.last, ".,;:!?".contains(last) else { return word }
+                return word.dropLast()
+            }
+            let left = stem(lhs)
+            return !left.isEmpty && left.caseInsensitiveCompare(stem(rhs)) == .orderedSame
+        }
         for index in offered.indices {
             let count = min(existing.count, offered.count - index)
             if (count > 1 || index == offered.count - 1),
-               offered[index...].prefix(count).elementsEqual(existing.prefix(count), by: {
-                   $0.caseInsensitiveCompare($1) == .orderedSame
-               }) {
+               offered[index...].prefix(count).elementsEqual(existing.prefix(count), by: sameWord) {
                 result = suggestion[..<offered[index].startIndex]
                 break
             }

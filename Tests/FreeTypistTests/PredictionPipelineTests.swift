@@ -218,6 +218,35 @@ final class PredictionPipelineTests: XCTestCase {
                        "  tomorrow")
     }
 
+    @MainActor
+    func testUnfinishedWordChecksPreserveRealRepairsAndRecheckAtBoundaries() {
+        for prefix in ["appl", "appli", "applic", "applica", "applicat", "applicati", "applicatio"] {
+            XCTAssertNil(SmartWritingFeatures.detectAutocorrect(in: "Open the " + prefix))
+        }
+        XCTAssertEqual(SmartWritingFeatures.detectAutocorrect(in: "Please aactual")?.correctedWord, "actual")
+        XCTAssertEqual(SmartWritingFeatures.detectAutocorrect(in: "Please shoudl")?.correctedWord, "should")
+        XCTAssertNil(SmartWritingFeatures.detectAutocorrect(in: "This brings hapines"))
+        XCTAssertEqual(SmartWritingFeatures.detectAutocorrect(in: "This brings hapiness")?.correctedWord, "happiness")
+        XCTAssertEqual(SmartWritingFeatures.detectAutocorrect(in: "This brings hapiness ")?.correctedWord, "happiness ")
+    }
+
+    @MainActor
+    func testRepeatedParagraphChecksRespectProtectedTextAndUpdatedExclusions() throws {
+        let prefix = String(repeating: "x", count: 1200)
+            + " 👩🏽‍💻 `speelling`speelling/path speelling@example.org (www.speelling.org) speelling42 "
+        let text = prefix + "speelling"
+        let snapshot = TextInputSnapshot(identity: 1, text: text, selection: NSRange(location: text.utf16.count, length: 0))
+        let fix = try XCTUnwrap(SentenceSpellingCorrector.correction(in: snapshot))
+        XCTAssertEqual(fix.count, 1)
+        XCTAssertEqual(fix.edit.result.text, prefix + "spelling")
+        XCTAssertNil(SentenceSpellingCorrector.correction(in: snapshot, ignoredRanges: [fix.edit.range]))
+        XCTAssertNil(SentenceSpellingCorrector.wordCorrection(in: snapshot, ignoredWords: ["speelling"]))
+        XCTAssertEqual(SentenceSpellingCorrector.wordCorrection(in: snapshot)?.result.text, prefix + "spelling")
+        let edited = prefix + "speelling/path"
+        let protected = TextInputSnapshot(identity: 1, text: edited, selection: NSRange(location: edited.utf16.count, length: 0))
+        XCTAssertNil(SentenceSpellingCorrector.correction(in: protected))
+    }
+
     func testLengthLimitAvoidsLeavingDanglingPhrases() {
         XCTAssertEqual(PromptBuilder.finishAtWordLimit(" update its colours and ", maxWords: 4), " update its colours")
         XCTAssertEqual(PromptBuilder.finishAtWordLimit("the icons for the ", maxWords: 4), "the icons")

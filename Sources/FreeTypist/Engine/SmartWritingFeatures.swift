@@ -379,20 +379,17 @@ public struct SmartWritingFeatures: Sendable {
         // once the word is finished, and never change a valid word's meaning.
         if !hasTrailingSingleSpace,
            word.count < 3 || fastCommonTypos[lower]?.contains("'") == true { return nil }
+        // The only other inline repairs allowed below eight letters are
+        // repeated keys. Avoid asking macOS for guesses we would discard.
+        let unfinished = !hasTrailingSingleSpace && fastCommonTypos[lower] == nil
+        if unfinished, word.count < 8, repeatedKeystrokeCandidates(lower).isEmpty { return nil }
         // The spellchecker uses up to 240 UTF-16 units of preceding context.
         let context = String(precedingText.suffix(240 + repLen))
         let wordRange = NSRange(location: context.utf16.count - word.utf16.count - suffixSpace.utf16.count,
                                 length: word.utf16.count)
         guard let fixed = completedWordCorrection(word, ignoredWords: ignoredWords,
-                                                  context: context, wordRange: wordRange) else { return nil }
-        if !hasTrailingSingleSpace, fastCommonTypos[lower] == nil {
-            // Do not mistake a short unfinished word or identifier for a typo.
-            let clearLongTypo = word.count >= 8 && !hasTechnicalContext(context)
-                && editDistance(lower, fixed.lowercased()) == 1
-                && (NSSpellChecker.shared.completions(forPartialWordRange: NSRange(location: 0, length: word.utf16.count),
-                    in: word, language: "en_GB", inSpellDocumentWithTag: 0) ?? []).isEmpty
-            guard repeatedKeystrokeCorrection(word) == fixed || clearLongTypo else { return nil }
-        }
+                                                  context: context, wordRange: wordRange,
+                                                  unfinished: unfinished) else { return nil }
         return AutocorrectSuggestion(misspelledWord: word, correctedWord: fixed + suffixSpace,
                                      replacementLength: repLen)
     }
@@ -401,6 +398,11 @@ public struct SmartWritingFeatures: Sendable {
     /// Real words, names, abbreviations and code identifiers are left alone.
     @MainActor
     private static var completedWordCache: [String: (correction: String?, checkedAt: Date)] = [:]
+
+    // A dictionary hit is independent of the surrounding paragraph. A
+    // suggested replacement still needs its exact context and feedback.
+    @MainActor
+    private static var dictionaryHits: [String: Date] = [:]
 
     @MainActor
     static func warmSpellingChecker() {
@@ -411,9 +413,14 @@ public struct SmartWritingFeatures: Sendable {
     @MainActor
     static func completedWordCorrection(_ word: String, ignoredWords: Set<String> = [],
                                         feedback: [String: SpellingFeedback] = [:],
-                                        context: String? = nil, wordRange: NSRange? = nil) -> String? {
-        // Consult preferences before the cache so rejecting or forgetting a word
-        // takes effect immediately, including in already checked paragraphs.
+                                        context: String? = nil, wordRange: NSRange? = nil,
+                                        unfinished: Bool = false) -> String? {
+        guard (2...48).contains(word.count), word.allSatisfy(\.isLetter),
+              word.dropFirst().allSatisfy({ !$0.isUppercase }) else { return nil }
+        let now = Date()
+        if let checked = dictionaryHits[word], now.timeIntervalSince(checked) < 60 { return nil }
+        let lower = word.lowercased()
+        guard !ambiguousWords.contains(lower), !developerTerms.contains(lower) else { return nil }
         if let key = AppSettings.spellingKey(word), ignoredWords.contains(key) { return nil }
         let fullText = (context ?? word) as NSString
         let fullRange = wordRange ?? NSRange(location: 0, length: word.utf16.count)
@@ -425,12 +432,23 @@ public struct SmartWritingFeatures: Sendable {
         let window = fullText.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start))
         let text = fullText.substring(with: window)
         let range = NSRange(location: fullRange.location - window.location, length: fullRange.length)
-        let cacheKey = "\(word)\u{1e}\(range.location)\u{1e}\(text)"
-        let now = Date()
+        // An unfinished prefix must be reconsidered once the word ends.
+        let unfinishedContext = unfinished ? (context ?? word) : nil
+        let cacheKey = "\(unfinished)\u{1e}\(word)\u{1e}\(range.location)\u{1e}\(unfinishedContext ?? text)"
         if let cached = completedWordCache[cacheKey], now.timeIntervalSince(cached.checkedAt) < 60 {
             return cached.correction.flatMap { allowsCorrection(word, correction: $0, feedback: feedback) ? $0 : nil }
         }
-        let correction = uncachedCompletedWordCorrection(word, context: text, wordRange: range)
+        // Accept valid regional variants before considering a replacement.
+        if ["en_GB", "en_US"].contains(where: { language in
+            NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: language,
+                wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        }) {
+            if dictionaryHits.count >= 512 { dictionaryHits.removeAll(keepingCapacity: true) }
+            dictionaryHits[word] = now
+            return nil
+        }
+        let correction = uncachedCompletedWordCorrection(word, context: text, wordRange: range,
+                                                         unfinishedContext: unfinishedContext)
         // Keep only a small, short-lived in-memory vocabulary. Nothing is persisted.
         if completedWordCache.count >= 512 { completedWordCache.removeAll(keepingCapacity: true) }
         completedWordCache[cacheKey] = (correction, now)
@@ -456,24 +474,10 @@ public struct SmartWritingFeatures: Sendable {
     }
 
     @MainActor
-    private static func uncachedCompletedWordCorrection(_ word: String, context: String, wordRange: NSRange) -> String? {
-        guard (2...48).contains(word.count),
-              word.allSatisfy({ $0.isLetter }),
-              word.dropFirst().allSatisfy({ !$0.isUppercase }) else { return nil }
+    private static func uncachedCompletedWordCorrection(_ word: String, context: String, wordRange: NSRange,
+                                                        unfinishedContext: String?) -> String? {
         let lower = word.lowercased()
         let checker = NSSpellChecker.shared
-        func isWord(_ candidate: String) -> Bool {
-            ["en_GB", "en_US"].contains { language in
-                checker.checkSpelling(of: candidate, startingAt: 0, language: language,
-                    wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
-            }
-        }
-        // These valid words and informal abbreviations must not be rewritten automatically.
-        // Regional spelling variants are valid too; accepting "finalize" must
-        // not immediately produce another suggestion to replace it with "finalise".
-        let ambiguous = ["ill", "id", "form", "fro", "lets", "wont", "were", "well", "its",
-                         "cant", "thats", "therefor", "pls", "plz", "thx", "ty"]
-        guard !ambiguous.contains(lower), !developerTerms.contains(lower), !isWord(word) else { return nil }
         if let fixed = fastCommonTypos[lower], fixed != lower {
             return fixed.contains("I'") ? fixed : preserveCase(original: word, replacement: fixed)
         }
@@ -481,17 +485,29 @@ public struct SmartWritingFeatures: Sendable {
 
         if let fixed = repeatedKeystrokeCorrection(word) { return fixed }
         // Do not guess at unfamiliar capitalised names.
-        guard word.first?.isUppercase != true,
-              let fixed = checker.correction(forWordRange: wordRange,
+        guard word.first?.isUppercase != true else { return nil }
+        if let unfinishedContext {
+            // A possible completion rules out a general correction. Asking
+            // for a spelling guess first is expensive for every partial word.
+            guard word.count >= 8, !hasTechnicalContext(unfinishedContext),
+                  (checker.completions(forPartialWordRange: NSRange(location: 0, length: word.utf16.count),
+                      in: word, language: "en_GB", inSpellDocumentWithTag: 0) ?? []).isEmpty else { return nil }
+        }
+        guard let fixed = checker.correction(forWordRange: wordRange,
                   in: context, language: "en_GB", inSpellDocumentWithTag: 0),
               fixed.allSatisfy(\.isLetter), fixed.lowercased() != lower,
-              fixed.first == word.first, editDistance(lower, fixed.lowercased()) <= 2 else { return nil }
+              fixed.first == word.first, editDistance(lower, fixed.lowercased()) <= (unfinishedContext == nil ? 2 : 1) else { return nil }
         // A general dictionary is not evidence that an unfamiliar code term is
         // wrong. In technical prose keep only clear transpositions at this stage;
         // curated typos and repeated-key repairs have already been handled.
         if hasTechnicalContext(context), !isAdjacentTransposition(lower, fixed.lowercased()) { return nil }
         return fixed
     }
+
+    private static let ambiguousWords: Set<String> = [
+        "ill", "id", "form", "fro", "lets", "wont", "were", "well", "its",
+        "cant", "thats", "therefor", "pls", "plz", "thx", "ty"
+    ]
 
     private static let developerTerms: Set<String> = [
         "navbar", "navbars", "frontend", "backend", "middleware", "webhook", "webhooks",
@@ -516,29 +532,31 @@ public struct SmartWritingFeatures: Sendable {
         return a[changed[0]] == b[changed[1]] && a[changed[1]] == b[changed[0]]
     }
 
-    @MainActor
-    private static func repeatedKeystrokeCorrection(_ word: String) -> String? {
-        let lower = word.lowercased()
-        func isWord(_ candidate: String) -> Bool {
-            NSSpellChecker.shared.checkSpelling(of: candidate, startingAt: 0, language: "en_GB",
-                wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
-        }
+    private static func repeatedKeystrokeCandidates(_ lower: String) -> Set<String> {
         // Repeated letters and repeated endings: outsiide, sentencee, playgroundnd.
         let letters = Array(lower)
         var candidates = Set<String>()
-        guard letters.count >= 4 else { return nil }
+        guard letters.count >= 4 else { return [] }
         for index in 1..<letters.count where letters[index] == letters[index - 1] {
             var shortened = letters
             shortened.remove(at: index)
-            let candidate = String(shortened)
-            if isWord(candidate) { candidates.insert(candidate) }
+            candidates.insert(String(shortened))
         }
         if letters.count >= 6 {
             for length in 2...min(3, letters.count / 2) {
                 let ending = String(lower.suffix(length))
                 let shortened = String(lower.dropLast(length))
-                if shortened.hasSuffix(ending), isWord(shortened) { candidates.insert(shortened) }
+                if shortened.hasSuffix(ending) { candidates.insert(shortened) }
             }
+        }
+        return candidates
+    }
+
+    @MainActor
+    private static func repeatedKeystrokeCorrection(_ word: String) -> String? {
+        let candidates = repeatedKeystrokeCandidates(word.lowercased()).filter { candidate in
+            NSSpellChecker.shared.checkSpelling(of: candidate, startingAt: 0, language: "en_GB",
+                wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
         }
         if candidates.count == 1, let fixed = candidates.first {
             return preserveCase(original: word, replacement: fixed)

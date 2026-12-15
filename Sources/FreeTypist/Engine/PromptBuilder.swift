@@ -351,6 +351,7 @@ public struct PromptBuilder {
         if let boundary = draft.last(where: { !$0.isWhitespace }), "-–—.?!".contains(boundary),
            let first = proposedWords.first,
            ["yes", "no", "sure", "certainly", "absolutely", "indeed", "okay", "ok"].contains(first)
+            || (boundary == "?" && first == "because")
             || proposedWords.starts(with: ["of", "course"])
             || proposedWords.starts(with: ["thanks", "for", "sharing"])
             || proposedWords.starts(with: ["i", "can", "help"])
