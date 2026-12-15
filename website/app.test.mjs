@@ -68,13 +68,14 @@ test('invalid release data still reports and disables the download without retry
   assert.equal(page.download['aria-disabled'], 'true');
 });
 
-test('transient HTTP failures get one retry and confirmed failures still disable the download', async () => {
-  for (const status of [429, 503]) {
+test('transient HTTP failures get one retry and leave the independent download available', async () => {
+  for (const status of [408, 429, 503]) {
     const page = await loadPage(new Response(null, { status }), new Response(null, { status }));
     assert.equal(page.signals.length, 2);
     assert.deepEqual(page.logs, ['warn']);
     assert.deepEqual(page.issues, []);
-    assert.equal(page.download.href, undefined);
+    assert.equal(page.download.href, '/download');
+    assert.equal(page.download['aria-disabled'], undefined);
   }
 });
 

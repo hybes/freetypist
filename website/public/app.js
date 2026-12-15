@@ -121,7 +121,7 @@ async function fetchRelease() {
 }
 
 function transientFailure(error) {
-  return error?.name === 'TimeoutError' || releaseStatus === 429 || releaseStatus >= 500;
+  return error?.name === 'TimeoutError' || releaseStatus === 408 || releaseStatus === 429 || releaseStatus >= 500;
 }
 
 fetchRelease().catch(async error => {
@@ -141,9 +141,9 @@ fetchRelease().catch(async error => {
     ...errorAttributes(error), 'url.path': '/release.json', 'http.response.status_code': releaseStatus,
     'duration_ms': duration, 'page.url': location.href, online: navigator.onLine,
   });
-  // /download checks the release independently, so a timeout doesn't rule out a download.
-  if (error?.name === 'TimeoutError') return;
-  if (!offline && !transientFailure(error)) captureException(error, { tags: { operation: 'release_metadata' } });
+  // /download validates the release independently if the metadata request stalls or fails temporarily.
+  if (transientFailure(error)) return;
+  if (!offline) captureException(error, { tags: { operation: 'release_metadata' } });
   status.textContent = 'Please try again in a few minutes.';
   download.textContent = 'Download unavailable';
   download.setAttribute('aria-disabled', 'true');

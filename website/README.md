@@ -35,7 +35,7 @@ What is logged:
 
 - `error` `release: metadata …` when `mac.json` cannot be fetched, returns an error status, is not JSON or fails validation (with the reason, status, path and duration).
 - `error`/`warn` `release: upstream returned <status> for <file>` and `release: <file> fetch failed …` from the download and appcast proxy. 5xx and appcast failures are errors; other 4xx archive responses are warnings.
-- `warn` `release: download details unavailable in the browser …` when the page cannot load `/release.json`. The browser retries a timeout, HTTP 429 or 5xx once. A second transient failure logs one warning without raising an issue. A timeout leaves the download link available because `/download` checks the release independently. When the visitor's connection dropped the request (`Failed to fetch`, `Load failed`, `NetworkError…` or `AbortError`), it is `info` and raises no issue.
+- `warn` `release: download details unavailable in the browser …` when the page cannot load `/release.json`. The browser retries a timeout, HTTP 408, 429 or 5xx once. A second transient failure logs one warning without raising an issue and leaves the download link available because `/download` checks the release independently. When the visitor's connection dropped the request (`Failed to fetch`, `Load failed`, `NetworkError…` or `AbortError`), it is `info` and raises no issue.
 - `info` `download: redirected to <file> (v<version>)` for each `/download` redirect, with country, colo, referrer and user agent.
 - Any other `console.warn` or `console.error` in either runtime, through `consoleLoggingIntegration`. Node runtime warnings (`ExperimentalWarning`, `DeprecationWarning` and similar) are dropped.
 
