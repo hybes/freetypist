@@ -28,17 +28,20 @@ function render() {
   const suggesting = phase === 'suggestion' || phase === 'pressing';
   const result = example.target ? example.before.replace(example.target, example.correction) : example.before + example.suggestion;
   const input = phase === 'typing' ? Array.from(example.before).slice(0, characters).join('') : example.before;
-  typed.textContent = accepted ? result : input;
-  hint.textContent = accepted ? 'Accepted with Tab' : 'Accept suggestion';
   if (suggesting && example.target) {
     const start = example.before.indexOf(example.target);
     const replacement = document.createElement('span');
     replacement.className = 'replacement';
     replacement.textContent = example.target;
-    typed.replaceChildren(example.before.slice(0, start), replacement, example.before.slice(start + example.target.length));
+    typed.textContent = example.before.slice(0, start);
+    typed.append(replacement, example.before.slice(start + example.target.length));
     const correction = document.createElement('strong');
     correction.textContent = example.correction;
-    hint.replaceChildren(example.target + ' → ', correction);
+    hint.textContent = example.target + ' → ';
+    hint.append(correction);
+  } else {
+    typed.textContent = accepted ? result : input;
+    hint.textContent = accepted ? 'Accepted with Tab' : 'Accept suggestion';
   }
   ghost.textContent = suggesting ? (example.suggestion || '') : '';
   description.textContent = accepted ? result : example.description;
@@ -114,10 +117,26 @@ let releaseStatus;
 
 async function fetchRelease() {
   releaseStatus = undefined;
-  const response = await fetch('/release.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-  releaseStatus = response.status;
-  if (!response.ok) throw new Error(`Release details returned HTTP ${response.status}`);
-  return response.json();
+  let signal, deadline;
+  if (typeof globalThis.AbortSignal?.timeout === 'function') {
+    signal = AbortSignal.timeout(10000);
+  } else if (typeof AbortController === 'function') {
+    const controller = new AbortController();
+    signal = controller.signal;
+    deadline = setTimeout(() => controller.abort(), 10000);
+  }
+  try {
+    const response = await fetch('/release.json', { cache: 'no-store', signal });
+    releaseStatus = response.status;
+    if (!response.ok) throw new Error(`Release details returned HTTP ${response.status}`);
+    return await response.json();
+  } catch (error) {
+    // Older browsers report our deadline as AbortError, just like a dropped connection.
+    if (signal?.aborted) throw new DOMException('Release details timed out', 'TimeoutError');
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 function transientFailure(error) {
