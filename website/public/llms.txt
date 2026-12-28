@@ -1,0 +1,17 @@
+# FreeTypist
+
+> A free typing assistant for Mac. It suggests the next few words as you write and fixes typos. Press Tab to accept.
+
+- Needs a Mac with Apple silicon and macOS 14 or later.
+- Free, with no account needed.
+- Suggestions run on the Mac by default and work offline. You can choose the built-in predictor or download a model.
+- Writing history is off until you turn it on. App Rules can exclude sensitive apps.
+- If you choose a remote Ollama server over Tailscale, FreeTypist sends it up to 320 characters from the current line for each suggestion. Clipboard and window context stay on the Mac.
+- Using FreeTypist in other apps needs Accessibility access in System Settings.
+
+## Links
+
+- [Website](https://freetypist.com/): setup, keyboard shortcuts and privacy
+- [Download for Mac](https://freetypist.com/download): the latest release
+- [Source code](https://github.com/hybes/freetypist)
+- [Report an issue](https://github.com/hybes/freetypist/issues)

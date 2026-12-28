@@ -43,6 +43,7 @@ test('builds skip missing tokens, upload when configured and tolerate upload fai
       });
       const publicFiles = await readdir(join(cwd, 'dist/public'));
       assert.ok(publicFiles.includes('app.js') && publicFiles.includes('index.html'));
+      for (const file of ['robots.txt', 'sitemap.xml', 'llms.txt', 'share.png', 'icon-512.png']) assert.ok(publicFiles.includes(file), file);
       assert.ok(!publicFiles.some(file => file.endsWith('.map')));
       assert.ok(!(await readdir(join(cwd, 'dist'))).some(file => file.endsWith('.map')));
       assert.doesNotMatch(await readFile(join(cwd, 'dist/public/app.js'), 'utf8'), /test-build-secret|sourceMappingURL/);
