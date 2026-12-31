@@ -18,6 +18,12 @@ test('the share image is a small 1200 by 630 PNG that matches its tags', async (
   assert.equal(tag('twitter:card'), 'summary_large_image');
 });
 
+test('the large page icon is a small file', async () => {
+  const [, name] = html.match(/<span class="app-key"><img [^>]*src="\/([^"]+)"/);
+  const icon = await read(name);
+  assert.ok(icon.length < 40_000, `${name}: ${icon.length} bytes`);
+});
+
 test('robots.txt allows crawling and points to a sitemap of the canonical page', async () => {
   const robots = await read('robots.txt', 'utf8');
   assert.match(robots, /^User-agent: \*\nAllow: \/$/m);
